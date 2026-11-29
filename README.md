@@ -54,3 +54,37 @@ Join our community of developers creating universal apps.
 
 - [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
 - [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+
+
+
+
+
+for building new build 
+eas build --platform android --profile production --clear-cache
+ios
+eas build --platform ios --profile production --clear-cache
+increase this each time
+"versionCode": 1
+"version": "1.5.0"
+after build suceed
+android
+eas submit --platform android --profile production
+ios
+eas submit --platform ios --profile production
+
+for ota not need to increase versions
+for ota
+
+first check 
+eas build:list --platform android
+eas build:list --platform ios
+eas fingerprint:compare --build-id 198fb212-6be8-4594-bc6d-d2adcc881e6a --environment production
+if output is like
+"✅ Fingerprint ae3b2a246987830c6943542dac0ac2180f78ef70 from ANDROID build matches fingerprint ae3b2a246987830c6943542dac0ac2180f78ef70 from local directory"
+we good to do OTA
+npm run update:production -- --message "Branch switching and caching"
+or
+eas update \
+  --channel production \
+  --environment production \
+  --message "Fix flyer generator"

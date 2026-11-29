@@ -1,0 +1,40 @@
+diff --git a/../flore-damore-staff/src/features/billing/billing.service.ts b/docs/proposed-order-history-fix/billing.service.ts
+index cc62e68..e2b4438 100644
+--- a/../flore-damore-staff/src/features/billing/billing.service.ts
++++ b/docs/proposed-order-history-fix/billing.service.ts
+@@ -550,10 +550,17 @@ export async function completePayment({
+       }
+ 
+ 
+-      if (couponData && typeof couponData.customerId === "string" && couponData.customerId) {
+-        transaction.set(doc(db, "customerOrders", order.coupon.token), {
++      // One receipt per customer, including when a coupon and customer link overlap.
++      const couponCustomerId = typeof couponData?.customerId === "string" ? couponData.customerId : null;
++      const linkedCustomerId = typeof order.customerId === "string" ? order.customerId : null;
++      const recipients = new Set([couponCustomerId, linkedCustomerId].filter((id): id is string => !!id));
++      for (const customerId of recipients) {
++        const receiptId = customerId === couponCustomerId
++          ? order.coupon.token
++          : `order_${businessId}_${orderId}`;
++        transaction.set(doc(db, "customerOrders", receiptId), {
+           businessId,
+-          customerId: couponData.customerId,
++          customerId,
+           sourceOrderId: orderId,
+           orderNumber: String(order.orderNumber),
+           items: order.items.map((item: { name: string; quantity: number; unitPrice: number; lineTotal: number }) => ({
+@@ -563,9 +570,11 @@ export async function completePayment({
+           discountAmount: order.discountTotal,
+           taxAmount: order.taxTotal,
+           totalAmount: order.grandTotal,
+-          couponId: order.coupon.token,
+-          couponCode: couponData.displayCode,
+-          offerLabel: couponData.offerLabel,
++          ...(couponData ? {
++            couponId: order.coupon.token,
++            couponCode: couponData.displayCode,
++            offerLabel: couponData.offerLabel,
++          } : {}),
+           status: "completed",
+           source: "counter",
+           createdAt: serverTimestamp(),

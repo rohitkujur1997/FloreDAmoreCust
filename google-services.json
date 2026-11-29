@@ -1,0 +1,78 @@
+{
+  "project_info": {
+    "project_number": "374800557121",
+    "project_id": "flore-damore-offers",
+    "storage_bucket": "flore-damore-offers.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:374800557121:android:24f17becfbdb631bb512c0",
+        "android_client_info": {
+          "package_name": "com.floredamore.customer"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "374800557121-9ip6okakia49vpgl9nklcl9n2cd46o34.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.floredamore.customer",
+            "certificate_hash": "733aed0e61f95aab03bb4cee5909f6e56d627ef4"
+          }
+        },
+        {
+          "client_id": "374800557121-9jq0u6ujljljf5h78najih2f56nkkmji.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.floredamore.customer",
+            "certificate_hash": "42d47aef50f1660a8a9e1b2827477b17267858df"
+          }
+        },
+        {
+          "client_id": "374800557121-f90642jurnou1b0g09c70mlbjioh4ejl.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.floredamore.customer",
+            "certificate_hash": "8371d6296eb4d44d935ece796c502c265e618fd8"
+          }
+        },
+        {
+          "client_id": "374800557121-rb5fst2f6ijqvb828lv8prv4ifvt0kok.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.floredamore.customer",
+            "certificate_hash": "f826e29115690860c866486e503cb98be31d1c9f"
+          }
+        },
+        {
+          "client_id": "374800557121-7mac9ajs23g5chtnqfivpil0c3iojkkb.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCwiddlHIpuHACRcouCxVIITs5N1e_fVnA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "374800557121-7mac9ajs23g5chtnqfivpil0c3iojkkb.apps.googleusercontent.com",
+              "client_type": 3
+            },
+            {
+              "client_id": "374800557121-ivefk276ur18iigca0s79ju7mu5e81ua.apps.googleusercontent.com",
+              "client_type": 2,
+              "ios_info": {
+                "bundle_id": "com.floredamore.customer"
+              }
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

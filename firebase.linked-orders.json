@@ -1,0 +1,4 @@
+{
+  "firestore": { "rules": "firestore.shared.rules" },
+  "emulators": { "firestore": { "port": 8189 }, "ui": { "enabled": false } }
+}

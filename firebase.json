@@ -1,0 +1,17 @@
+{
+  "firestore": {
+    "rules": "firestore.shared.rules",
+    "indexes": "firestore.indexes.json",
+    "predeploy": [
+      "node scripts/check-shared-rules.cjs"
+    ]
+  },
+  "emulators": {
+    "firestore": {
+      "port": 8080
+    },
+    "ui": {
+      "enabled": false
+    }
+  }
+}

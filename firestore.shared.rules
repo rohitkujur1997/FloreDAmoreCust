@@ -1,0 +1,3776 @@
+rules_version = '2';
+
+service cloud.firestore {
+
+  match /databases/{database}/documents {
+
+
+    /*
+     * =====================================================
+     * AUTH HELPERS
+     * =====================================================
+     */
+
+    function isAuthenticated() {
+      return request.auth != null
+        && (!exists(/databases/$(database)/documents/staffAccountDeletions/$(request.auth.uid))
+          || get(/databases/$(database)/documents/staffAccountDeletions/$(request.auth.uid)).data.status == "restored")
+        && (!exists(/databases/$(database)/documents/customerAccountDeletions/$(request.auth.uid))
+          || get(/databases/$(database)/documents/customerAccountDeletions/$(request.auth.uid)).data.status == "restored");
+    }
+
+
+    /*
+     * =====================================================
+     * BUSINESS MEMBER HELPERS
+     * =====================================================
+     */
+
+    function memberPath(businessId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid);
+    }
+
+    // The owner of the original Flore D'Amore business administers every branch.
+    function isOrganizationOwner() {
+      return isAuthenticated()
+        && exists(/databases/$(database)/documents/businesses/flore-damore/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/businesses/flore-damore/members/$(request.auth.uid)).data.active == true
+        && get(/databases/$(database)/documents/businesses/flore-damore/members/$(request.auth.uid)).data.role == "owner";
+    }
+
+
+    function isActiveMember(businessId) {
+
+      return isOrganizationOwner() || (isAuthenticated()
+
+        && exists(
+          memberPath(businessId)
+        )
+
+        && get(
+          memberPath(businessId)
+        ).data.active == true
+
+        && get(
+          memberPath(businessId)
+        ).data.businessId == businessId);
+    }
+
+
+    function memberRole(businessId) {
+
+      return get(
+        memberPath(businessId)
+      ).data.role;
+    }
+
+
+    function isOwner(businessId) {
+
+      return isOrganizationOwner() || (isActiveMember(businessId) && memberRole(businessId) == "owner");
+    }
+
+
+    function isOwnerOrManager(businessId) {
+
+      return isOwner(businessId) || (isActiveMember(businessId) && memberRole(businessId) in [
+        "owner",
+        "manager"
+      ]);
+    }
+
+
+    /*
+     * Owner / Manager / Staff
+     *
+     * Cafe operational permissions.
+     */
+
+    function canRedeem(businessId) {
+
+      // Check organization ownership once, then evaluate local membership once.
+      // Re-entering isOwner/isActiveMember here can exhaust the evaluation budget
+      // in an atomic order + payment + table commit for ordinary staff.
+      return isOrganizationOwner() || (isAuthenticated()
+        && exists(memberPath(businessId))
+        && get(memberPath(businessId)).data.active == true
+        && get(memberPath(businessId)).data.businessId == businessId
+        && get(memberPath(businessId)).data.role in ["owner", "manager", "staff"]);
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMER HELPERS
+     * =====================================================
+     */
+
+
+    // Only catalogued branches belong to this organization.
+    function organizationBranch(branchId) {
+      return branchId == "flore-damore" || (exists(/databases/$(database)/documents/organizations/flore-damore/branches/$(branchId))
+        && get(/databases/$(database)/documents/organizations/flore-damore/branches/$(branchId)).data.active == true);
+    }
+    function sharedMemberHasRole(roles) {
+      let branch = get(/databases/$(database)/documents/organizations/flore-damore/staffAccess/$(request.auth.uid)).data.businessId;
+      let member = get(/databases/$(database)/documents/businesses/$(branch)/members/$(request.auth.uid)).data;
+      return organizationBranch(branch) && member.businessId == branch && member.active == true && member.role in roles;
+    }
+    function sharedRole(roles) {
+      return isOrganizationOwner() || (isAuthenticated()
+        && exists(/databases/$(database)/documents/organizations/flore-damore/staffAccess/$(request.auth.uid))
+        && sharedMemberHasRole(roles));
+    }
+    function sharedStaff() { return sharedRole(["owner", "manager", "staff"]); }
+    function sharedManager() { return sharedRole(["owner", "manager"]); }
+    function catalogReader(businessId) { return (businessId == "flore-damore" && sharedStaff()) || isActiveMember(businessId); }
+    function catalogManager(businessId) { return (businessId == "flore-damore" && sharedManager()) || isOwnerOrManager(businessId); }
+    function couponAllowedAt(coupon, branchId) {
+      return coupon.businessId == branchId || (coupon.businessId == "flore-damore" && organizationBranch(branchId));
+    }
+    function validCouponCustomerLink(before, after, coupon, branchId) {
+      let uid = coupon.get("customerId", null);
+      return (!after.diff(before).affectedKeys().hasAny(["customerId", "customerDisplayFields"]))
+        || (uid is string && after.customerId == uid
+          && before.get("customerId", null) in [null, uid]
+          && after.customerDisplayFields is list && after.customerDisplayFields.size() > 0
+          && after.customerDisplayFields.hasOnly(["firstName", "lastName", "email"])
+          && after.customerDisplayFields.size() == after.customerDisplayFields.toSet().size()
+          && get(/databases/$(database)/documents/customers/$(uid)).data.status == "active"
+          && couponAllowedAt(get(/databases/$(database)/documents/customers/$(uid)).data, branchId));
+    }
+    function validCouponRemoval() {
+      let before = resource.data;
+      let after = request.resource.data;
+      let originalTax = before.coupon.get("originalTaxTotal", null);
+      return before.status == "billing" && after.status == "billing" && before.coupon is map
+        && after.coupon == null
+        && after.diff(before).affectedKeys().hasOnly(["coupon", "discountTotal", "taxTotal", "grandTotal", "updatedAt"])
+        && after.updatedAt == request.time && after.discountTotal == 0
+        && after.taxTotal is number && after.taxTotal >= 0
+        && (originalTax != null ? after.taxTotal == originalTax
+          : (after.taxTotal == before.taxTotal
+            || (before.subtotal > before.discountTotal && math.abs(before.taxTotal - math.round(after.taxTotal * 1.0 * (before.subtotal - before.discountTotal) / before.subtotal * 100) / 100.0) <= 0.02)))
+        && after.grandTotal == math.round((before.subtotal + after.taxTotal) * 100) / 100.0;
+    }
+    function validCouponAttachment(branchId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let applied = after.coupon;
+      let coupon = get(/databases/$(database)/documents/coupons/$(applied.token)).data;
+      let campaign = get(/databases/$(database)/documents/businesses/$(coupon.businessId)/campaigns/$(coupon.campaignId)).data;
+      return before.status == "billing" && after.status == "billing" && before.coupon == null
+        && after.diff(before).affectedKeys().hasOnly(["coupon", "discountTotal", "taxTotal", "grandTotal", "updatedAt", "customerId", "customerDisplayFields"])
+        && validCouponCustomerLink(before, after, coupon, branchId)
+        && applied.get("originalTaxTotal", before.taxTotal) == before.taxTotal
+        && applied.keys().hasOnly(["token", "campaignId", "displayCode", "offerLabel", "discountType", "discountValue", "discountAmount", "originalTaxTotal"])
+        && applied.token is string && applied.campaignId == coupon.campaignId && applied.displayCode == coupon.displayCode
+        && applied.offerLabel == coupon.offerLabel && applied.discountType == campaign.discountType && applied.discountValue == campaign.discountValue
+        && couponAllowedAt(coupon, branchId) && coupon.status == "active" && coupon.redemptionCount < coupon.maximumRedemptions
+        && before.subtotal >= coupon.minimumOrderAmount && before.subtotal >= campaign.minimumOrder
+        && request.time >= coupon.validFrom && request.time <= coupon.expiresAt
+        && after.discountTotal == applied.discountAmount && after.discountTotal > 0 && after.discountTotal <= before.subtotal
+        && ((campaign.discountType == "percentage" && after.discountTotal == math.round(before.subtotal * campaign.discountValue) / 100.0)
+          || (campaign.discountType == "flat" && ((campaign.discountValue >= before.subtotal && after.discountTotal == before.subtotal)
+            || (campaign.discountValue < before.subtotal && after.discountTotal == math.round(campaign.discountValue * 100) / 100.0))))
+        // Accept existing clients, or proportional tax after a discount from updated clients.
+        && (after.taxTotal == before.taxTotal
+          || (before.subtotal > 0 && after.taxTotal == math.round(before.taxTotal * 1.0 * (before.subtotal - after.discountTotal) / before.subtotal * 100) / 100.0))
+        && after.grandTotal == math.round((before.subtotal - after.discountTotal + after.taxTotal) * 100) / 100.0
+        && after.grandTotal >= 0;
+    }
+
+    function paidOrderCouponMatches(branchId, orderId, order) {
+      let coupon = getAfter(/databases/$(database)/documents/coupons/$(order.coupon.token)).data;
+      let redemption = getAfter(/databases/$(database)/documents/businesses/$(branchId)/redemptions/$(order.coupon.token)).data;
+      return couponAllowedAt(coupon, branchId) && coupon.get("redeemedBusinessId", branchId) == branchId
+        && coupon.status == "redeemed" && coupon.redeemedBy == request.auth.uid && coupon.redeemedAt == request.time
+        && redemption.couponToken == order.coupon.token && redemption.businessId == branchId
+        && redemption.campaignId == order.coupon.campaignId && redemption.orderId == orderId && redemption.orderNumber == order.orderNumber
+        && redemption.discountAmount == order.discountTotal && redemption.finalAmount == order.grandTotal
+        && redemption.redeemedBy == request.auth.uid && redemption.redeemedAt == request.time && redemption.createdAt == request.time;
+    }
+    function validPaidOrder(branchId, orderId) {
+      let before = resource.data;
+      let after = request.resource.data;
+      let payment = getAfter(/databases/$(database)/documents/businesses/$(branchId)/payments/$(after.paymentId)).data;
+      return before.status == "billing" && after.status == "paid"
+        && after.diff(before).affectedKeys().hasOnly(["status", "paymentId", "paymentMethod", "paidAt", "updatedAt"])
+        && after.paymentId is string && after.paymentMethod in ["cash", "upi", "card"] && after.paidAt == request.time
+        && payment.businessId == branchId && payment.orderId == orderId && payment.orderNumber == before.orderNumber
+        && payment.amount == before.grandTotal && payment.method == after.paymentMethod && payment.receivedBy == request.auth.uid && payment.createdAt == request.time
+        && (before.coupon == null || (before.coupon is map && paidOrderCouponMatches(branchId, orderId, before)));
+    }
+
+    function validCampaign(d) {
+      return d.name is string && d.name.size() > 0 && d.offerTitle is string && d.offerDescription is string
+        && d.audience in ["public", "private"] && d.discountType in ["flat", "percentage"]
+        && d.discountValue is number && d.discountValue > 0 && (d.discountType != "percentage" || d.discountValue <= 100)
+        && d.minimumOrder is number && d.minimumOrder >= 0
+        && d.validFrom is timestamp && d.validUntil is timestamp && d.validUntil > d.validFrom
+        && d.status in ["draft", "scheduled", "active", "paused", "ended", "cancelled"];
+    }
+    match /organizations/flore-damore/staffAccess/{uid} {
+      allow get: if isAuthenticated() && request.auth.uid == uid;
+      allow create, update: if isAuthenticated() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(["businessId"])
+        && request.resource.data.businessId is string
+        && organizationBranch(request.resource.data.businessId) && canRedeem(request.resource.data.businessId);
+    }
+
+    function customerPath() {
+      return /databases/$(database)/documents/customers/$(request.auth.uid);
+    }
+
+
+    function isCustomer(customerId) {
+
+      return isAuthenticated()
+
+        && request.auth.uid
+          == customerId;
+    }
+
+
+    function isActiveCustomer() {
+
+      return isAuthenticated()
+
+        && exists(
+          customerPath()
+        )
+
+        && get(
+          customerPath()
+        ).data.status == "active";
+    }
+
+
+    // Keep legacy same-business reads; shared customers can browse registered cafés.
+    function customerMenuBranchAllowed(businessId) {
+      return customerBusinessId() == businessId
+        || (customerBusinessId() == "flore-damore"
+          && exists(/databases/$(database)/documents/organizations/flore-damore/branches/$(businessId))
+          && get(/databases/$(database)/documents/organizations/flore-damore/branches/$(businessId)).data.active == true);
+    }
+
+    function customerBusinessId() {
+
+      return get(
+        customerPath()
+      ).data.businessId;
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMERS
+     * =====================================================
+     */
+
+    function optionalString(data, key, maximum) {
+      return data.get(key, null) == null
+        || (data[key] is string && data[key].size() <= maximum);
+    }
+
+    function validCustomer(data) {
+      return data.firstName is string && data.firstName.size() >= 2
+        && data.firstName.size() <= 50
+        && optionalString(data, "lastName", 50)
+        && optionalString(data, "phone", 20)
+        && optionalString(data, "email", 320)
+        && optionalString(data, "dateOfBirth", 10)
+        && optionalString(data, "profileImageUrl", 2048)
+        && data.marketingConsent is bool
+        && data.pushNotificationsEnabled is bool
+        && data.updatedAt == request.time;
+    }
+
+    match /customers/{customerId} {
+
+
+      allow create:
+
+        if isCustomer(
+          customerId
+        )
+
+        && validCustomer(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          "businessId", "firstName", "lastName", "email", "phone", "authProvider",
+          "dateOfBirth", "profileImageUrl", "marketingConsent", "pushNotificationsEnabled",
+          "status", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.businessId is string
+        && exists(/databases/$(database)/documents/businesses/$(request.resource.data.businessId))
+
+        && request.resource.data.firstName
+          is string
+
+        && request.resource.data.status
+          == "active"
+
+        && request.resource.data.marketingConsent
+          is bool
+
+        && request.resource.data.pushNotificationsEnabled
+          is bool
+
+        && request.resource.data.authProvider in [
+          "phone",
+          "google",
+          "apple"
+        ]
+
+        && (
+
+          /*
+           * PHONE
+           */
+
+          (
+            request.resource.data.authProvider
+              == "phone"
+
+            && request.auth.token.get("phone_number", null)
+              != null
+
+            && request.resource.data.phone
+              == request.auth.token.get("phone_number", null)
+          )
+
+
+          ||
+
+
+          /*
+           * GOOGLE
+           */
+
+          (
+            request.resource.data.authProvider
+              == "google"
+
+            && request.auth.token.get("email", null)
+              != null
+
+            && request.resource.data.email
+              == request.auth.token.get("email", null)
+          )
+
+
+          ||
+
+
+          /*
+           * APPLE
+           */
+
+          (
+            request.resource.data.authProvider
+              == "apple"
+
+            && (
+
+              (
+                request.auth.token.get("email", null)
+                  != null
+
+                && request.resource.data.email
+                  == request.auth.token.get("email", null)
+              )
+
+              ||
+
+              (
+                request.auth.token.get("email", null)
+                  == null
+
+                && request.resource.data.email
+                  == null
+              )
+            )
+          )
+        );
+
+
+      allow get:
+
+        if isCustomer(
+          customerId
+        );
+
+
+      allow list:
+
+        if false;
+
+
+      allow update:
+
+        if isCustomer(
+          customerId
+        )
+
+        && validCustomer(request.resource.data)
+
+        && request.resource.data.businessId
+          == resource.data.businessId
+
+        && request.resource.data.email
+          == resource.data.email
+
+        && request.resource.data.authProvider
+          == resource.data.authProvider
+
+        && request.resource.data.status
+          == resource.data.status
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "firstName",
+            "lastName",
+            "phone",
+            "dateOfBirth",
+            "profileImageUrl",
+            "marketingConsent",
+            "pushNotificationsEnabled",
+            "updatedAt"
+          ]);
+
+
+      allow delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * TOP-LEVEL COUPONS
+     * =====================================================
+     */
+
+    match /coupons/{couponToken} {
+
+
+      /*
+       * Public direct lookup.
+       *
+       * Needed by customer-facing coupon URL.
+       */
+
+      allow get:
+
+        if resource == null || resource.data.get("customerId", null) == null
+          || (isAuthenticated() && (resource.data.customerId == request.auth.uid || catalogReader(resource.data.businessId)));
+
+
+      /*
+       * ===================================================
+       * LIST COUPONS
+       * ===================================================
+       */
+
+      allow list:
+
+        if isAuthenticated()
+
+        && (
+
+          /*
+           * CUSTOMER
+           */
+
+          (
+            isActiveCustomer()
+
+            && resource.data.customerId
+              == request.auth.uid
+
+            && resource.data.businessId
+              == customerBusinessId()
+          )
+
+
+          ||
+
+
+          /*
+           * STAFF
+           */
+
+          (
+            resource.data.businessId
+              is string
+
+            && catalogReader(
+              resource.data.businessId
+            )
+          )
+        );
+
+
+      /*
+       * ===================================================
+       * CREATE COUPON
+       * ===================================================
+       */
+
+      allow create:
+
+        if (
+
+          /*
+           * =================================================
+           * FLYER COUPON
+           * =================================================
+           */
+
+          (
+            request.resource.data.source == "flyer"
+            && request.resource.data.businessId
+              is string
+
+            && catalogManager(
+              request.resource.data.businessId
+            )
+            && get(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)).data.audience == "private"
+            && get(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)).data.status == "active"
+
+            && request.resource.data.createdBy
+              == request.auth.uid
+
+            && request.resource.data.campaignId
+              is string
+
+            && request.resource.data.batchId
+              is string
+
+            && request.resource.data.customerId
+              == null
+
+            && request.resource.data.source
+              == "flyer"
+
+            && request.resource.data.status
+              == "active"
+
+            && request.resource.data.redemptionCount
+              == 0
+
+            && request.resource.data.maximumRedemptions
+              == 1
+
+            && request.resource.data.displayCode
+              is string
+
+            && request.resource.data.qrValue
+              is string
+
+            && request.resource.data.offerLabel
+              is string
+
+            && request.resource.data.minimumOrderAmount
+              is number
+
+            && request.resource.data.validFrom
+              is timestamp
+
+            && request.resource.data.expiresAt
+              is timestamp
+
+            && request.resource.data.redeemedAt
+              == null
+
+            && request.resource.data.redeemedBy
+              == null
+          )
+
+
+          ||
+
+
+          /*
+           * =================================================
+           * CUSTOMER CAMPAIGN COUPON
+           * =================================================
+           */
+
+          (
+            isActiveCustomer()
+
+            && request.resource.data.businessId
+              == customerBusinessId()
+
+            && request.resource.data.customerId
+              == request.auth.uid
+
+            && request.resource.data.createdBy
+              == request.auth.uid
+
+            && request.resource.data.source
+              == "campaign"
+
+            && request.resource.data.batchId
+              == null
+
+            && request.resource.data.campaignId
+              is string
+
+            && request.resource.data.status
+              == "active"
+
+            && request.resource.data.maximumRedemptions
+              == 1
+
+            && request.resource.data.redemptionCount
+              == 0
+
+            && request.resource.data.redeemedAt
+              == null
+
+            && request.resource.data.redeemedBy
+              == null
+
+            && request.resource.data.displayCode
+              is string
+
+            && request.resource.data.qrValue
+              is string
+
+            && request.resource.data.createdAt
+              == request.time
+
+            && request.resource.data.updatedAt
+              == request.time
+
+
+            /*
+             * Campaign must be public.
+             */
+
+            && get(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+            ).data.audience
+              == "public"
+
+
+            /*
+             * Campaign must be active.
+             */
+
+            && get(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+            ).data.status
+              == "active"
+
+
+            /*
+             * Values copied from campaign.
+             */
+
+            && request.resource.data.offerLabel
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.offerTitle
+
+            && request.resource.data.terms
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.offerDescription
+
+            && request.resource.data.minimumOrderAmount
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.minimumOrder
+
+            && request.resource.data.discountType
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.discountType
+
+            && request.resource.data.discountValue
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.discountValue
+
+            && request.resource.data.validFrom
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validFrom
+
+            && request.resource.data.expiresAt
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validUntil
+
+
+            /*
+             * Validity window.
+             */
+
+            && request.time
+              >= get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validFrom
+
+            && request.time
+              <= get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validUntil
+
+
+            /*
+             * Customer claim created atomically.
+             */
+
+            && existsAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            )
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.businessId
+              == request.resource.data.businessId
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.campaignId
+              == request.resource.data.campaignId
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.customerId
+              == request.auth.uid
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.couponToken
+              == couponToken
+          )
+        );
+
+
+      /*
+       * ===================================================
+       * REDEEM COUPON
+       * ===================================================
+       */
+
+      allow update:
+
+        if resource.data.businessId
+          is string
+
+        && canRedeem(request.resource.data.get("redeemedBusinessId", resource.data.businessId))
+        && couponAllowedAt(resource.data, request.resource.data.get("redeemedBusinessId", resource.data.businessId))
+
+        && resource.data.status
+          == "active"
+
+        && resource.data.redemptionCount
+          < resource.data.maximumRedemptions
+
+        && request.resource.data.redemptionCount
+          == resource.data.redemptionCount + 1
+
+        && request.resource.data.status
+          == "redeemed"
+
+        && request.resource.data.redeemedBy
+          == request.auth.uid
+
+        && request.resource.data.redeemedAt
+          == request.time
+
+        && request.resource.data.updatedAt
+          == request.time
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "redemptionCount",
+            "redeemedBusinessId",
+            "status",
+            "redeemedBy",
+            "redeemedAt",
+            "updatedAt"
+          ])
+
+
+        /*
+         * A matching redemption record is mandatory.
+         */
+
+        && existsAfter(
+          /databases/$(database)/documents/businesses/$(request.resource.data.get("redeemedBusinessId", resource.data.businessId))/redemptions/$(couponToken)
+        )
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(request.resource.data.get("redeemedBusinessId", resource.data.businessId))/redemptions/$(couponToken)
+        ).data.couponToken
+          == couponToken
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(request.resource.data.get("redeemedBusinessId", resource.data.businessId))/redemptions/$(couponToken)
+        ).data.businessId
+          == request.resource.data.get("redeemedBusinessId", resource.data.businessId)
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(request.resource.data.get("redeemedBusinessId", resource.data.businessId))/redemptions/$(couponToken)
+        ).data.redeemedBy
+          == request.auth.uid
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(request.resource.data.get("redeemedBusinessId", resource.data.businessId))/redemptions/$(couponToken)
+        ).data.redeemedAt
+          == request.time;
+
+
+      /*
+       * Owner may delete unused coupons only.
+       */
+
+      allow delete:
+
+        if resource.data.businessId
+          is string
+
+        && isOwner(
+          resource.data.businessId
+        )
+
+        && resource.data.status
+          != "redeemed"
+
+        && resource.data.redemptionCount
+          == 0;
+    }
+
+
+    /*
+     * =====================================================
+     * BUSINESSES
+     * =====================================================
+     */
+
+
+    match /coupons/{token} {
+      function validPersonalCoupon(d) {
+        let campaign = get(/databases/$(database)/documents/businesses/flore-damore/campaigns/$(d.campaignId)).data;
+        let customer = get(/databases/$(database)/documents/customers/$(d.customerId)).data;
+        let delivery = getAfter(/databases/$(database)/documents/businesses/flore-damore/campaigns/$(d.campaignId)/deliveries/$(d.customerId)).data;
+        return !exists(/databases/$(database)/documents/businesses/flore-damore/campaigns/$(d.campaignId)/deliveries/$(d.customerId))
+          && d.keys().hasOnly(["businessId", "campaignId", "batchId", "customerId", "source", "offerLabel", "minimumOrderAmount", "terms", "mapsUrl", "discountType", "discountValue", "maximumRedemptions", "redemptionCount", "status", "redeemedAt", "redeemedBy", "validFrom", "expiresAt", "displayCode", "qrValue", "createdBy", "createdAt", "updatedAt"])
+          && d.businessId == "flore-damore" && d.source == "manual" && d.batchId == null
+          && d.createdBy == request.auth.uid && d.createdAt == request.time && d.updatedAt == request.time
+          && d.customerId is string && customer.status == "active" && customer.businessId == "flore-damore"
+          && campaign.audience == "private" && campaign.status == "active"
+          && request.time >= campaign.validFrom && request.time < campaign.validUntil
+          && d.offerLabel == campaign.offerTitle && d.terms == campaign.offerDescription
+          && d.discountType == campaign.discountType && d.discountValue == campaign.discountValue
+          && d.minimumOrderAmount == campaign.minimumOrder && d.validFrom == campaign.validFrom && d.expiresAt == campaign.validUntil
+          && d.maximumRedemptions == 1 && d.redemptionCount == 0 && d.status == "active" && d.redeemedBy == null && d.redeemedAt == null
+          && d.displayCode is string && d.qrValue is string && d.mapsUrl is string
+          && delivery.couponToken == token && delivery.customerId == d.customerId && delivery.createdAt == request.time;
+      }
+      allow create: if request.resource.data.source == "manual" && sharedManager() && validPersonalCoupon(request.resource.data);
+    }
+    match /businesses/flore-damore/campaigns/{campaignId}/deliveries/{customerId} {
+      allow get: if sharedManager();
+      allow create: if sharedManager()
+        && request.resource.data.keys().hasOnly(["customerId", "couponToken", "createdBy", "createdAt"])
+        && request.resource.data.customerId == customerId && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && getAfter(/databases/$(database)/documents/coupons/$(request.resource.data.couponToken)).data.customerId == customerId
+        && getAfter(/databases/$(database)/documents/coupons/$(request.resource.data.couponToken)).data.campaignId == campaignId
+        && getAfter(/databases/$(database)/documents/coupons/$(request.resource.data.couponToken)).data.source == "manual"
+        && !exists(/databases/$(database)/documents/coupons/$(request.resource.data.couponToken));
+    }
+
+    match /organizations/flore-damore/branches/{branchId} {
+      // Names and addresses are required for employees to choose their assigned location.
+      allow get, list: if isAuthenticated();
+      allow create: if isOrganizationOwner()
+        && request.resource.data.businessId == branchId
+        && request.resource.data.name is string
+        && request.resource.data.active == true
+        && request.resource.data.createdBy == request.auth.uid;
+      allow update: if isOrganizationOwner();
+      allow delete: if false;
+    }
+
+    match /businesses/{businessId} {
+
+
+      /*
+       * ===================================================
+       * BUSINESS DOCUMENT
+       * ===================================================
+       */
+
+      allow get:
+
+        if isActiveMember(
+          businessId
+        );
+
+
+      allow list:
+
+        if false;
+
+
+      allow create:
+
+        if false;
+
+
+      allow update:
+
+        if isOwner(
+          businessId
+        );
+
+
+      allow delete:
+
+        if false;
+
+
+      /*
+       * ===================================================
+       * MENU CATEGORIES
+       * ===================================================
+       */
+
+      match /menuCategories/{categoryId} {
+
+
+        allow get, list:
+
+          if isActiveMember(businessId)
+          || (isActiveCustomer()
+            && customerMenuBranchAllowed(businessId)
+            && resource.data.businessId == businessId
+            && resource.data.active == true);
+
+
+        allow create:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && request.resource.data.id
+            == categoryId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.sortOrder
+            is int
+
+          && request.resource.data.active
+            == true
+
+          && request.resource.data.createdAt
+            == request.time
+
+          && request.resource.data.updatedAt
+            == request.time;
+
+
+        allow update:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.id
+            == resource.data.id
+
+          && request.resource.data.createdAt
+            == resource.data.createdAt
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.sortOrder
+            is int
+
+          && request.resource.data.active
+            is bool
+
+          && request.resource.data.updatedAt
+            == request.time
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "name",
+              "sortOrder",
+              "active",
+              "updatedAt"
+            ]);
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          );
+      }
+
+
+      /*
+       * ===================================================
+       * MENU ITEMS
+       * ===================================================
+       */
+
+      match /menuItems/{itemId} {
+
+  function validMenuMediaUrl(url) {
+    return url == null || (url is string && url.size() <= 2048
+      && url.matches('https://[^/]+/.*'));
+  }
+
+  function validMenuHighlights(data) {
+    return validMenuMediaUrl(data.get('videoUrl', null))
+      && validMenuMediaUrl(data.get('gifUrl', null))
+      && data.get('popular', false) is bool;
+  }
+
+  /*
+   * ===================================================
+   * READ
+   * ===================================================
+   */
+
+  allow get, list:
+
+    if isActiveMember(businessId)
+      || (isActiveCustomer()
+        && customerMenuBranchAllowed(businessId)
+        && resource.data.businessId == businessId
+        && resource.data.active == true);
+
+
+  /*
+   * ===================================================
+   * CREATE
+   * ===================================================
+   */
+
+  allow create:
+
+    if isOwnerOrManager(businessId)
+    && validMenuHighlights(request.resource.data)
+
+    && request.resource.data.keys().hasOnly([
+      "id",
+      "businessId",
+      "categoryId",
+      "name",
+      "description",
+      "imageUrl",
+      "videoUrl",
+      "gifUrl",
+      "popular",
+      "price",
+      "taxMode",
+      "taxRate",
+      "taxName",
+      "trackStock",
+      "stockQuantity",
+      "favourite",
+      "active",
+      "available",
+      "sortOrder",
+      "createdAt",
+      "updatedAt"
+    ])
+
+    && request.resource.data.id
+      == itemId
+
+    && request.resource.data.businessId
+      == businessId
+
+    && request.resource.data.categoryId
+      is string
+
+    && request.resource.data.name
+      is string
+
+    && request.resource.data.price
+      is number
+
+    && request.resource.data.price
+      >= 0
+
+
+    /*
+     * =================================================
+     * TAX
+     * =================================================
+     */
+
+    && request.resource.data.taxMode
+      in [
+        "inclusive",
+        "exclusive"
+      ]
+
+    && request.resource.data.taxRate
+      is number
+
+    && request.resource.data.taxRate
+      >= 0
+
+    && request.resource.data.taxRate
+      <= 100
+
+    && request.resource.data.taxName
+      is string
+
+
+    /*
+     * =================================================
+     * STOCK
+     * =================================================
+     */
+
+    && request.resource.data.trackStock
+      is bool
+
+    && (
+
+      (
+        request.resource.data.trackStock
+          == false
+
+        && request.resource.data.stockQuantity
+          == null
+      )
+
+      ||
+
+      (
+        request.resource.data.trackStock
+          == true
+
+        && (
+
+          request.resource.data.stockQuantity
+            == null
+
+          ||
+
+          (
+            request.resource.data.stockQuantity
+              is number
+
+            && request.resource.data.stockQuantity
+              >= 0
+          )
+        )
+      )
+    )
+
+
+    /*
+     * =================================================
+     * POS
+     * =================================================
+     */
+
+    && request.resource.data.favourite
+      is bool
+
+    && request.resource.data.active
+      == true
+
+    && request.resource.data.available
+      == true
+
+    && request.resource.data.sortOrder
+      is int
+
+    && request.resource.data.createdAt
+      == request.time
+
+    && request.resource.data.updatedAt
+      == request.time;
+
+
+  /*
+   * ===================================================
+   * UPDATE
+   * ===================================================
+   */
+
+  allow update:
+
+    if isOwnerOrManager(businessId)
+    && validMenuHighlights(request.resource.data)
+
+    && resource.data.businessId
+      == businessId
+
+    && request.resource.data.businessId
+      == businessId
+
+    // Imported menu items may predate these metadata fields. Preserve their
+    // existing values (or absence); the allowed-change list still forbids edits.
+    && request.resource.data.get("id", itemId)
+      == resource.data.get("id", itemId)
+
+    && request.resource.data.get("createdAt", null)
+      == resource.data.get("createdAt", null)
+
+
+    /*
+     * =================================================
+     * BASIC DATA
+     * =================================================
+     */
+
+    && request.resource.data.categoryId
+      is string
+
+    && request.resource.data.name
+      is string
+
+    && request.resource.data.price
+      is number
+
+    && request.resource.data.price
+      >= 0
+
+
+    /*
+     * =================================================
+     * TAX
+     * =================================================
+     */
+
+    && request.resource.data.taxMode
+      in [
+        "inclusive",
+        "exclusive"
+      ]
+
+    && request.resource.data.taxRate
+      is number
+
+    && request.resource.data.taxRate
+      >= 0
+
+    && request.resource.data.taxRate
+      <= 100
+
+    && request.resource.data.taxName
+      is string
+
+
+    /*
+     * =================================================
+     * STOCK
+     * =================================================
+     */
+
+    && request.resource.data.trackStock
+      is bool
+
+    && (
+
+      (
+        request.resource.data.trackStock
+          == false
+
+        && request.resource.data.stockQuantity
+          == null
+      )
+
+      ||
+
+      (
+        request.resource.data.trackStock
+          == true
+
+        && (
+
+          request.resource.data.stockQuantity
+            == null
+
+          ||
+
+          (
+            request.resource.data.stockQuantity
+              is number
+
+            && request.resource.data.stockQuantity
+              >= 0
+          )
+        )
+      )
+    )
+
+
+    /*
+     * =================================================
+     * FLAGS
+     * =================================================
+     */
+
+    && request.resource.data.favourite
+      is bool
+
+    && request.resource.data.active
+      is bool
+
+    && request.resource.data.available
+      is bool
+
+    && request.resource.data.sortOrder
+      is int
+
+    && request.resource.data.updatedAt
+      == request.time
+
+
+    /*
+     * =================================================
+     * ALLOWED CHANGES
+     * =================================================
+     */
+
+    && request.resource.data
+      .diff(resource.data)
+      .affectedKeys()
+      .hasOnly([
+        "categoryId",
+        "name",
+        "description",
+        "price",
+        "imageUrl",
+        "videoUrl",
+        "gifUrl",
+        "popular",
+        "taxMode",
+        "taxRate",
+        "taxName",
+        "trackStock",
+        "stockQuantity",
+        "favourite",
+        "active",
+        "available",
+        "sortOrder",
+        "updatedAt"
+      ]);
+
+
+  /*
+   * ===================================================
+   * DELETE
+   * ===================================================
+   */
+
+  allow delete:
+
+    if isOwner(
+      businessId
+    );
+}
+
+
+      /*
+       * ===================================================
+       * KITCHEN ORDER TICKETS
+       * ===================================================
+       */
+
+      match /kots/{kotId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        /*
+         * CREATE KOT
+         */
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && request.resource.data.id
+            == kotId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.orderId
+            is string
+
+          && request.resource.data.orderNumber
+            is int
+
+          && request.resource.data.items
+            is list
+
+          && request.resource.data.items.size()
+            > 0
+
+          && request.resource.data.status
+            == "new"
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.createdAt
+            == request.time
+
+          && request.resource.data.startedAt
+            == null
+
+          && request.resource.data.readyAt
+            == null
+
+          && request.resource.data.servedAt
+            == null
+
+          && existsAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          )
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.businessId
+            == businessId
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.status
+            in [
+              "open",
+              "kot_sent",
+              "preparing",
+              "ready",
+              "served"
+            ];
+
+
+        /*
+         * new -> preparing -> ready -> served
+         */
+
+        allow update:
+
+          if canRedeem(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.id
+            == resource.data.id
+
+          && request.resource.data.orderId
+            == resource.data.orderId
+
+          && request.resource.data.orderNumber
+            == resource.data.orderNumber
+
+          && request.resource.data.tableId
+            == resource.data.tableId
+
+          && request.resource.data.tableName
+            == resource.data.tableName
+
+          && request.resource.data.items
+            == resource.data.items
+
+          && request.resource.data.createdBy
+            == resource.data.createdBy
+
+          && request.resource.data.createdAt
+            == resource.data.createdAt
+
+          && request.resource.data.updatedAt
+            == request.time
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "status",
+              "startedAt",
+              "readyAt",
+              "servedAt",
+              "updatedAt"
+            ])
+
+          && (
+
+            /*
+             * NEW -> PREPARING
+             */
+
+            (
+              resource.data.status
+                == "new"
+
+              && request.resource.data.status
+                == "preparing"
+
+              && request.resource.data.startedAt
+                == request.time
+
+              && request.resource.data.readyAt
+                == null
+
+              && request.resource.data.servedAt
+                == null
+            )
+
+
+            ||
+
+
+            /*
+             * PREPARING -> READY
+             */
+
+            (
+              resource.data.status
+                == "preparing"
+
+              && request.resource.data.status
+                == "ready"
+
+              && request.resource.data.startedAt
+                == resource.data.startedAt
+
+              && request.resource.data.readyAt
+                == request.time
+
+              && request.resource.data.servedAt
+                == null
+            )
+
+
+            ||
+
+
+            /*
+             * READY -> SERVED
+             */
+
+            (
+              resource.data.status
+                == "ready"
+
+              && request.resource.data.status
+                == "served"
+
+              && request.resource.data.startedAt
+                == resource.data.startedAt
+
+              && request.resource.data.readyAt
+                == resource.data.readyAt
+
+              && request.resource.data.servedAt
+                == request.time
+            )
+          );
+
+
+        allow delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * PAYMENTS
+       * ===================================================
+       */
+
+      match /payments/{paymentId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        /*
+         * Payment must be created atomically with
+         * the order becoming PAID.
+         */
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && request.resource.data.keys().hasOnly([
+            "id",
+            "businessId",
+            "orderId",
+            "orderNumber",
+            "amount",
+            "method",
+            "receivedBy",
+            "createdAt"
+          ])
+
+          && request.resource.data.id
+            == paymentId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.orderId
+            is string
+
+          && request.resource.data.orderNumber
+            is int
+
+          && request.resource.data.amount
+            is number
+
+          && request.resource.data.amount
+            >= 0
+
+          && request.resource.data.method in [
+            "cash",
+            "upi",
+            "card"
+          ]
+
+          && request.resource.data.receivedBy
+            == request.auth.uid
+
+          && request.resource.data.createdAt
+            == request.time
+
+
+          /*
+           * Matching order.
+           */
+
+          && existsAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          )
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.status
+            == "paid"
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.orderNumber
+            == request.resource.data.orderNumber
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.paymentId
+            == paymentId
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.paymentMethod
+            == request.resource.data.method
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.grandTotal
+            == request.resource.data.amount
+
+          && getAfter(
+            /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+          ).data.paidAt
+            == request.time;
+
+
+        allow update, delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * TABLES
+       * ===================================================
+       */
+
+      match /tables/{tableId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        /*
+         * CREATE TABLE
+         */
+
+        allow create:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.number
+            is int
+
+          && request.resource.data.number
+            > 0
+
+          && request.resource.data.capacity
+            is int
+
+          && request.resource.data.capacity
+            > 0
+
+          && request.resource.data.status
+            == "available"
+
+          && request.resource.data.activeOrderId
+            == null
+
+          && request.resource.data.active
+            == true;
+
+
+        /*
+         * UPDATE TABLE
+         */
+
+        allow update:
+
+          if (
+
+            /*
+             * =================================================
+             * CONFIGURATION
+             * =================================================
+             */
+
+            (
+              isOwnerOrManager(
+                businessId
+              )
+
+              && resource.data.businessId
+                == businessId
+
+              && request.resource.data.businessId
+                == businessId
+
+              && request.resource.data.status
+                == resource.data.status
+
+              && request.resource.data.activeOrderId
+                == resource.data.activeOrderId
+
+              && request.resource.data.name
+                is string
+
+              && request.resource.data.number
+                is int
+
+              && request.resource.data.number
+                > 0
+
+              && request.resource.data.capacity
+                is int
+
+              && request.resource.data.capacity
+                > 0
+
+              && request.resource.data.active
+                is bool
+
+              && request.resource.data
+                .diff(resource.data)
+                .affectedKeys()
+                .hasOnly([
+                  "name",
+                  "number",
+                  "capacity",
+                  "active",
+                  "updatedAt"
+                ])
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * OPERATIONAL STATE
+             * =================================================
+             */
+
+            (
+              canRedeem(
+                businessId
+              )
+
+              && resource.data.businessId
+                == businessId
+
+              && request.resource.data.businessId
+                == businessId
+
+              && request.resource.data
+                .diff(resource.data)
+                .affectedKeys()
+                .hasOnly([
+                  "status",
+                  "activeOrderId",
+                  "updatedAt"
+                ])
+
+              && request.resource.data.updatedAt
+                == request.time
+
+              && request.resource.data.status in [
+                "available",
+                "occupied",
+                "billing"
+              ]
+
+              && (
+
+                /*
+                 * AVAILABLE -> OCCUPIED
+                 */
+
+                (
+                  resource.data.status
+                    == "available"
+
+                  && resource.data.activeOrderId
+                    == null
+
+                  && request.resource.data.status
+                    == "occupied"
+
+                  && request.resource.data.activeOrderId
+                    is string
+
+                  && existsAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.activeOrderId)
+                  )
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.activeOrderId)
+                  ).data.businessId
+                    == businessId
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.activeOrderId)
+                  ).data.tableId
+                    == tableId
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.activeOrderId)
+                  ).data.status
+                    == "open"
+                )
+
+
+                ||
+
+
+                /*
+                 * OCCUPIED -> BILLING
+                 */
+
+                (
+                  resource.data.status
+                    == "occupied"
+
+                  && resource.data.activeOrderId
+                    is string
+
+                  && request.resource.data.status
+                    == "billing"
+
+                  && request.resource.data.activeOrderId
+                    == resource.data.activeOrderId
+
+                  && existsAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  )
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.status
+                    == "billing"
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.tableId
+                    == tableId
+                )
+
+
+                ||
+
+
+                /*
+                 * BILLING -> AVAILABLE
+                 */
+
+                (
+                  resource.data.status
+                    == "billing"
+
+                  && resource.data.activeOrderId
+                    is string
+
+                  && request.resource.data.status
+                    == "available"
+
+                  && request.resource.data.activeOrderId
+                    == null
+
+                  && existsAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  )
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.status
+                    == "paid"
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.tableId
+                    == tableId
+                )
+
+
+                ||
+
+
+                /*
+                 * OCCUPIED -> AVAILABLE (CANCELLED ORDER)
+                 */
+
+                (
+                  isOwnerOrManager(
+                    businessId
+                  )
+
+                  && resource.data.status
+                    == "occupied"
+
+                  && resource.data.activeOrderId
+                    is string
+
+                  && request.resource.data.status
+                    == "available"
+
+                  && request.resource.data.activeOrderId
+                    == null
+
+                  && existsAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  )
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.status
+                    == "cancelled"
+
+                  && getAfter(
+                    /databases/$(database)/documents/businesses/$(businessId)/orders/$(resource.data.activeOrderId)
+                  ).data.tableId
+                    == tableId
+                )
+              )
+            )
+          );
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          )
+
+          && resource.data.status
+            == "available"
+
+          && resource.data.activeOrderId
+            == null;
+      }
+
+
+      /*
+       * ===================================================
+       * POS ORDERS
+       * ===================================================
+       */
+
+      match /orders/{orderId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        /*
+         * =================================================
+         * CREATE ORDER
+         * =================================================
+         */
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && request.resource.data.get("customerId", null) == null
+          && request.resource.data.get("customerDisplayFields", []) == []
+
+          && request.resource.data.id
+            == orderId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.orderNumber
+            is int
+
+          && request.resource.data.orderNumber
+            > 0
+
+          && request.resource.data.type in [
+            "dine_in",
+            "takeaway"
+          ]
+
+          && request.resource.data.status
+            == "open"
+
+          && request.resource.data.items
+            is list
+
+          && request.resource.data.items.size()
+            == 0
+
+          && request.resource.data.subtotal
+            == 0
+
+          && request.resource.data.discountTotal
+            == 0
+
+          && request.resource.data.taxTotal
+            == 0
+
+          && request.resource.data.grandTotal
+            == 0
+
+          && request.resource.data.coupon
+            == null
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.createdAt
+            == request.time
+
+          && request.resource.data.updatedAt
+            == request.time
+
+          && request.resource.data.paidAt
+            == null
+
+          && (
+
+            /*
+             * DINE IN
+             */
+
+            (
+              request.resource.data.type
+                == "dine_in"
+
+              && request.resource.data.tableId
+                is string
+
+              && request.resource.data.tableName
+                is string
+
+              && existsAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/tables/$(request.resource.data.tableId)
+              )
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/tables/$(request.resource.data.tableId)
+              ).data.status
+                == "occupied"
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/tables/$(request.resource.data.tableId)
+              ).data.activeOrderId
+                == orderId
+            )
+
+
+            ||
+
+
+            /*
+             * TAKEAWAY
+             */
+
+            (
+              request.resource.data.type
+                == "takeaway"
+
+              && request.resource.data.tableId
+                == null
+
+              && request.resource.data.tableName
+                == null
+            )
+          );
+
+
+        /*
+         * =================================================
+         * UPDATE ORDER
+         * =================================================
+         */
+
+        // Coupon operations cannot modify items, identity, status, payment, or other order data.
+        allow update: if resource.data.status == "billing" && request.resource.data.status == "billing"
+          && resource.data.businessId == businessId
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            "coupon", "discountTotal", "taxTotal", "grandTotal", "updatedAt", "customerId", "customerDisplayFields"
+          ])
+          && request.resource.data.updatedAt == request.time
+          && ((resource.data.coupon == null && request.resource.data.coupon is map
+              && validCouponAttachment(businessId))
+            || (resource.data.coupon is map && request.resource.data.coupon == null && validCouponRemoval()))
+          && canRedeem(businessId);
+
+        allow update:
+
+          if canRedeem(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+
+          /*
+           * Immutable data.
+           */
+
+          && request.resource.data.id
+            == resource.data.id
+
+          && request.resource.data.orderNumber
+            == resource.data.orderNumber
+
+          && request.resource.data.type
+            == resource.data.type
+
+          && request.resource.data.tableId
+            == resource.data.tableId
+
+          && request.resource.data.tableName
+            == resource.data.tableName
+
+          && request.resource.data.createdBy
+            == resource.data.createdBy
+
+          && request.resource.data.createdAt
+            == resource.data.createdAt
+
+
+          /*
+           * Every update changes updatedAt.
+           */
+
+          && request.resource.data.updatedAt
+            == request.time
+
+
+          /*
+           * Only these fields are mutable.
+           */
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "items",
+              "subtotal",
+              "discountTotal",
+              "taxTotal",
+              "grandTotal",
+              "coupon",
+              "status",
+              "updatedAt",
+              "paidAt",
+              "paymentId",
+              "paymentMethod"
+            ])
+
+
+          /*
+           * =================================================
+           * VALID TRANSITIONS
+           * =================================================
+           */
+
+          && (
+
+            /*
+             * =================================================
+             * OPEN -> OPEN
+             * =================================================
+             */
+
+            (
+              resource.data.status in [
+                "open",
+                "kot_sent",
+                "preparing",
+                "ready",
+                "served"
+              ]
+
+              && request.resource.data.status
+                == resource.data.status
+
+              && request.resource.data.coupon
+                == null
+
+              && request.resource.data.discountTotal
+                == 0
+            )
+
+
+            ||
+
+
+            /*
+             * Owner and manager can cancel an unbilled order.
+             */
+
+            (
+              request.resource.data.status == "cancelled"
+              && resource.data.status in [
+                "open",
+                "kot_sent",
+                "preparing",
+                "ready",
+                "served"
+              ]
+
+              && isOwnerOrManager(businessId)
+
+              && request.resource.data.items
+                == resource.data.items
+
+              && request.resource.data.subtotal
+                == resource.data.subtotal
+
+              && request.resource.data.discountTotal
+                == resource.data.discountTotal
+
+              && request.resource.data.taxTotal
+                == resource.data.taxTotal
+
+              && request.resource.data.grandTotal
+                == resource.data.grandTotal
+
+              && request.resource.data.coupon
+                == resource.data.coupon
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * OPEN -> KOT SENT
+             * =================================================
+             */
+
+            (
+              resource.data.status in [
+                "open",
+                "kot_sent",
+                "preparing",
+                "ready",
+                "served"
+              ]
+
+              && request.resource.data.status
+                == "kot_sent"
+
+              && request.resource.data.items
+                is list
+
+              && request.resource.data.items.size()
+                > 0
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * KOT SENT -> PREPARING
+             * =================================================
+             */
+
+            (
+              resource.data.status
+                == "kot_sent"
+
+              && request.resource.data.status
+                == "preparing"
+
+              && request.resource.data.items
+                == resource.data.items
+
+              && request.resource.data.subtotal
+                == resource.data.subtotal
+
+              && request.resource.data.discountTotal
+                == resource.data.discountTotal
+
+              && request.resource.data.taxTotal
+                == resource.data.taxTotal
+
+              && request.resource.data.grandTotal
+                == resource.data.grandTotal
+
+              && request.resource.data.coupon
+                == resource.data.coupon
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * PREPARING -> READY
+             * =================================================
+             */
+
+            (
+              resource.data.status
+                == "preparing"
+
+              && request.resource.data.status
+                == "ready"
+
+              && request.resource.data.items
+                == resource.data.items
+
+              && request.resource.data.subtotal
+                == resource.data.subtotal
+
+              && request.resource.data.discountTotal
+                == resource.data.discountTotal
+
+              && request.resource.data.taxTotal
+                == resource.data.taxTotal
+
+              && request.resource.data.grandTotal
+                == resource.data.grandTotal
+
+              && request.resource.data.coupon
+                == resource.data.coupon
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * READY -> SERVED
+             * =================================================
+             */
+
+            (
+              resource.data.status
+                == "ready"
+
+              && request.resource.data.status
+                == "served"
+
+              && request.resource.data.items
+                == resource.data.items
+
+              && request.resource.data.subtotal
+                == resource.data.subtotal
+
+              && request.resource.data.discountTotal
+                == resource.data.discountTotal
+
+              && request.resource.data.taxTotal
+                == resource.data.taxTotal
+
+              && request.resource.data.grandTotal
+                == resource.data.grandTotal
+
+              && request.resource.data.coupon
+                == resource.data.coupon
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * OPEN -> BILLING
+             * =================================================
+             */
+
+            (
+              resource.data.status in [
+                "open",
+                "kot_sent",
+                "preparing",
+                "ready",
+                "served"
+              ]
+
+              && request.resource.data.status
+                == "billing"
+
+              && request.resource.data.items
+                == resource.data.items
+
+              && request.resource.data.subtotal
+                == resource.data.subtotal
+
+              && request.resource.data.discountTotal
+                == resource.data.discountTotal
+
+              && request.resource.data.taxTotal
+                == resource.data.taxTotal
+
+              && request.resource.data.grandTotal
+                == resource.data.grandTotal
+
+              && request.resource.data.coupon
+                == resource.data.coupon
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * BILLING -> BILLING
+             *
+             * APPLY COUPON
+             * =================================================
+             */
+
+            (resource.data.status == "billing" && request.resource.data.status == "billing"
+              && request.resource.data.coupon is map && validCouponAttachment(businessId))
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * BILLING -> PAID
+             *
+             * PAYMENT + OPTIONAL COUPON REDEMPTION
+             * MUST HAPPEN ATOMICALLY.
+             * =================================================
+             */
+
+            (resource.data.status == "billing" && request.resource.data.status == "paid" && validPaidOrder(businessId, orderId))
+          );
+
+
+        allow delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * POS COUNTERS
+       * ===================================================
+       */
+
+      match /counters/{counterId} {
+
+
+        allow get:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && counterId
+            == "orders"
+
+          && request.resource.data.value
+            is int
+
+          && request.resource.data.value
+            == 1
+
+          && request.resource.data.updatedAt
+            == request.time;
+
+
+        allow update:
+
+          if canRedeem(
+            businessId
+          )
+
+          && counterId
+            == "orders"
+
+          && resource.data.value
+            is int
+
+          && request.resource.data.value
+            is int
+
+          && request.resource.data.value
+            == resource.data.value + 1
+
+          && request.resource.data.updatedAt
+            == request.time
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "value",
+              "updatedAt"
+            ]);
+
+
+        allow list, delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * MEMBERS
+       * ===================================================
+       */
+
+      match /attendance/{attendanceId} {
+        allow get: if isActiveMember(businessId)
+          && (resource.data.uid == request.auth.uid || isOwnerOrManager(businessId));
+        allow list: if isOwnerOrManager(businessId)
+          || (isActiveMember(businessId) && resource.data.uid == request.auth.uid);
+        allow create: if isActiveMember(businessId)
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.name is string
+          && request.resource.data.role in ["owner", "manager", "staff"]
+          && request.resource.data.date is string
+          && request.resource.data.checkedInAt == request.time
+          && request.resource.data.checkedOutAt == null;
+        allow update: if isActiveMember(businessId)
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.uid == resource.data.uid
+          && request.resource.data.name == resource.data.name
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.date == resource.data.date
+          && request.resource.data.checkedInAt == resource.data.checkedInAt;
+        allow delete: if false;
+      }
+
+      match /chatMessages/{messageId} {
+        allow get, list: if isActiveMember(businessId);
+        allow create: if isActiveMember(businessId)
+          && request.resource.data.senderId == request.auth.uid
+          && request.resource.data.senderName is string
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 1000
+          && request.resource.data.createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwnerOrManager(businessId);
+      }
+
+      match /pushTokens/{tokenOwnerId} {
+        allow create, update: if isActiveMember(businessId)
+          && tokenOwnerId == request.auth.uid
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.token is string;
+        allow delete: if isActiveMember(businessId) && tokenOwnerId == request.auth.uid;
+        allow get, list: if false;
+      }
+
+      match /members/{memberId} {
+
+        function validInvitationMembership() {
+          let d = request.resource.data;
+          let invitation = get(/databases/$(database)/documents/businesses/$(businessId)/invitations/$(d.invitationId)).data;
+          let accepted = getAfter(/databases/$(database)/documents/businesses/$(businessId)/invitations/$(d.invitationId)).data;
+          return isAuthenticated()
+            && request.auth.token.email_verified == true
+            && memberId == request.auth.uid
+            && d.keys().hasOnly(["uid", "businessId", "invitationId", "name", "email", "role", "active", "createdBy", "createdAt", "updatedAt"])
+            && d.uid == memberId && d.businessId == businessId
+            && invitation.businessId == businessId && invitation.status == "pending"
+            && invitation.email == request.auth.token.email.lower()
+            && d.email == invitation.email && d.name == invitation.name
+            && d.role == invitation.role && d.role in ["manager", "staff"]
+            && d.active == true && d.createdBy == invitation.createdBy
+            && d.createdAt == request.time && d.updatedAt == request.time
+            && accepted.status == "accepted" && accepted.acceptedBy == memberId
+            && accepted.acceptedAt == request.time;
+        }
+
+
+        allow get:
+
+          if isAuthenticated()
+
+          && (
+
+            memberId
+              == request.auth.uid
+
+            ||
+
+            isOwnerOrManager(businessId)
+          );
+
+
+        allow list:
+
+          if isOwnerOrManager(businessId);
+
+
+        allow create:
+
+          if (
+            isOwner(businessId)
+            && request.resource.data.uid == memberId
+            && request.resource.data.businessId == businessId
+            && request.resource.data.role in ["manager", "staff"]
+            && request.resource.data.active == true
+            && request.resource.data.createdBy == request.auth.uid
+          ) || (
+            isOrganizationOwner()
+            && request.resource.data.uid == request.auth.uid
+            && request.resource.data.uid == memberId
+            && request.resource.data.businessId == businessId
+            && request.resource.data.role == "owner"
+            && request.resource.data.active == true
+            && request.resource.data.createdBy == request.auth.uid
+            && existsAfter(/databases/$(database)/documents/organizations/flore-damore/branches/$(businessId))
+          ) || (request.resource.data.keys().hasAll(["invitationId"]) && validInvitationMembership());
+
+
+        allow update:
+
+          if isOwner(
+            businessId
+          )
+
+          && resource.data.role
+            != "owner"
+
+          && request.resource.data.uid
+            == resource.data.uid
+
+          && request.resource.data.businessId
+            == resource.data.businessId
+
+          && request.resource.data.role in [
+            "manager",
+            "staff"
+          ]
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "name",
+              "email",
+              "role",
+              "active",
+              "updatedAt"
+            ]);
+
+
+        allow delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * INVITATIONS
+       * ===================================================
+       */
+
+      match /invitations/{invitationId} {
+        function verifiedRecipient() {
+          return isAuthenticated() && request.auth.token.email_verified == true
+            && resource.data.email == request.auth.token.email.lower();
+        }
+        function validPendingInvitation() {
+          let d = request.resource.data;
+          return d.keys().hasOnly(["businessId", "name", "email", "role", "status", "createdBy", "createdAt", "acceptedBy", "acceptedAt"])
+            && d.businessId == businessId && d.name is string && d.name.size() > 0 && d.name.size() <= 100
+            && d.email is string && d.email == d.email.lower() && d.email.size() > 3 && d.email.size() <= 254
+            && d.role in ["manager", "staff"] && d.status == "pending"
+            && d.createdBy == request.auth.uid && d.createdAt == request.time
+            && d.acceptedBy == null && d.acceptedAt == null;
+        }
+        allow get, list: if isOwner(businessId) || verifiedRecipient();
+        allow create: if isOwner(businessId) && validPendingInvitation();
+        allow update: if (
+          verifiedRecipient() && resource.data.status == "pending"
+          && request.resource.data.status == "accepted"
+          && request.resource.data.acceptedBy == request.auth.uid
+          && request.resource.data.acceptedAt == request.time
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "acceptedBy", "acceptedAt"])
+          && !exists(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid))
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.invitationId == invitationId
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.uid == request.auth.uid
+          && getAfter(/databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid)).data.createdAt == request.time
+        ) || (
+          isOwner(businessId) && resource.data.status == "pending"
+          && request.resource.data.status == "cancelled"
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status"])
+        ) || (
+          isOwner(businessId) && resource.data.status == "cancelled" && validPendingInvitation()
+          && request.resource.data.email == resource.data.email
+        );
+        allow delete: if false;
+      }
+
+
+      /*
+       * ===================================================
+       * CAMPAIGNS
+       * ===================================================
+       */
+
+      match /campaigns/{campaignId} {
+
+
+        allow get, list:
+
+          if catalogReader(
+            businessId
+          )
+
+          ||
+
+          (
+            isActiveCustomer()
+
+            && customerBusinessId()
+              == businessId
+
+            && resource.data.audience
+              == "public"
+
+            && resource.data.status in [
+              "active",
+              "scheduled"
+            ]
+          );
+
+
+        allow create:
+
+          if catalogManager(
+            businessId
+          )
+
+          && validCampaign(request.resource.data)
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.offerTitle
+            is string
+
+          && request.resource.data.offerDescription
+            is string
+
+          && request.resource.data.audience in [
+            "public",
+            "private"
+          ]
+
+          && request.resource.data.discountType in [
+            "percentage",
+            "flat"
+          ]
+
+          && request.resource.data.discountValue
+            is number
+
+          && request.resource.data.minimumOrder
+            is number
+
+          && request.resource.data.validFrom
+            is timestamp
+
+          && request.resource.data.validUntil
+            is timestamp
+
+          && request.resource.data.status in [
+            "draft",
+            "scheduled",
+            "active",
+            "paused",
+            "ended",
+            "cancelled"
+          ];
+
+
+        allow update:
+
+          if catalogManager(
+            businessId
+          )
+
+          && validCampaign(request.resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "updatedAt"])
+          && request.resource.data.updatedAt == request.time
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.audience in [
+            "public",
+            "private"
+          ]
+
+          && request.resource.data.status in [
+            "draft",
+            "scheduled",
+            "active",
+            "paused",
+            "ended",
+            "cancelled"
+          ];
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          );
+
+
+        /*
+         * =================================================
+         * CLAIMS
+         * =================================================
+         */
+
+        match /claims/{customerId} {
+
+
+          allow get:
+
+            if isActiveCustomer()
+
+            && request.auth.uid
+              == customerId
+
+            && customerBusinessId()
+              == businessId;
+
+
+          allow list:
+
+            if false;
+
+
+          allow create:
+
+            if isActiveCustomer()
+
+            && request.auth.uid
+              == customerId
+
+            && customerBusinessId()
+              == businessId
+
+            && request.resource.data.businessId
+              == businessId
+
+            && request.resource.data.campaignId
+              == campaignId
+
+            && request.resource.data.customerId
+              == request.auth.uid
+
+            && request.resource.data.couponToken
+              is string
+
+            && request.resource.data.createdAt
+              == request.time
+
+
+            /*
+             * Campaign public and active.
+             */
+
+            && get(
+              /databases/$(database)/documents/businesses/$(businessId)/campaigns/$(campaignId)
+            ).data.audience
+              == "public"
+
+            && get(
+              /databases/$(database)/documents/businesses/$(businessId)/campaigns/$(campaignId)
+            ).data.status
+              == "active"
+
+
+            /*
+             * Matching coupon created atomically.
+             */
+
+            && existsAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            )
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.businessId
+              == businessId
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.campaignId
+              == campaignId
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.customerId
+              == request.auth.uid
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.source
+              == "campaign";
+
+
+          allow update, delete:
+
+            if false;
+        }
+      }
+
+
+      /*
+       * ===================================================
+       * COUPON GENERATION BATCHES
+       * ===================================================
+       */
+
+      match /batches/{batchId} {
+
+
+        allow get, list:
+
+          if catalogReader(
+            businessId
+          );
+
+
+        allow create:
+
+          if catalogManager(
+            businessId
+          )
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.campaignId
+            is string
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.quantity
+            is int
+
+          && request.resource.data.quantity
+            > 0
+
+          && request.resource.data.quantity
+            <= 1000
+
+          && request.resource.data.generatedCount
+            == 0
+
+          && request.resource.data.status
+            == "generating";
+
+
+        allow update:
+
+          if catalogManager(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.campaignId
+            == resource.data.campaignId
+
+          && request.resource.data.createdBy
+            == resource.data.createdBy
+
+          && request.resource.data.quantity
+            == resource.data.quantity
+
+          && request.resource.data.status in [
+            "generating",
+            "completed",
+            "failed"
+          ]
+
+          && request.resource.data.generatedCount
+            >= 0
+
+          && request.resource.data.generatedCount
+            <= resource.data.quantity
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "generatedCount",
+              "status",
+              "completedAt",
+              "updatedAt"
+            ]);
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          );
+      }
+
+
+      /*
+       * ===================================================
+       * REDEMPTIONS
+       * ===================================================
+       *
+       * Two supported flows:
+       *
+       * 1. POS redemption
+       *    - contains orderId
+       *    - requires matching PAID order
+       *
+       * 2. Legacy standalone redemption
+       *    - no orderId
+       *    - preserved for existing scanner workflow
+       * ===================================================
+       */
+
+      match /redemptions/{couponToken} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && (
+
+            /*
+             * =================================================
+             * POS REDEMPTION
+             * =================================================
+             */
+
+            (
+              request.resource.data.keys().hasAny([
+                "orderId"
+              ])
+
+              && request.resource.data.keys().hasOnly([
+                "couponToken",
+                "businessId",
+                "campaignId",
+                "orderId",
+                "orderNumber",
+                "discountAmount",
+                "finalAmount",
+                "redeemedBy",
+                "redeemedAt",
+                "createdAt"
+              ])
+
+              && request.resource.data.couponToken
+                == couponToken
+
+              && request.resource.data.businessId
+                == businessId
+
+              && request.resource.data.campaignId
+                is string
+
+              && request.resource.data.orderId
+                is string
+
+              && request.resource.data.orderNumber
+                is int
+
+              && request.resource.data.discountAmount
+                is number
+
+              && request.resource.data.discountAmount
+                > 0
+
+              && request.resource.data.finalAmount
+                is number
+
+              && request.resource.data.finalAmount
+                >= 0
+
+              && request.resource.data.redeemedBy
+                == request.auth.uid
+
+              && request.resource.data.redeemedAt
+                == request.time
+
+              && request.resource.data.createdAt
+                == request.time
+
+
+              /*
+               * Coupon must become redeemed.
+               */
+
+              && existsAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              )
+
+              && couponAllowedAt(getAfter(/databases/$(database)/documents/coupons/$(couponToken)).data, businessId)
+              && getAfter(/databases/$(database)/documents/coupons/$(couponToken)).data.get("redeemedBusinessId", businessId) == businessId
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.status
+                == "redeemed"
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.redeemedBy
+                == request.auth.uid
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.redeemedAt
+                == request.time
+
+
+              /*
+               * Matching POS order must become PAID.
+               */
+
+              && existsAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              )
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.status
+                == "paid"
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.orderNumber
+                == request.resource.data.orderNumber
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.coupon
+                is map
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.coupon.token
+                == couponToken
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.coupon.campaignId
+                == request.resource.data.campaignId
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.discountTotal
+                == request.resource.data.discountAmount
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.grandTotal
+                == request.resource.data.finalAmount
+
+              && getAfter(
+                /databases/$(database)/documents/businesses/$(businessId)/orders/$(request.resource.data.orderId)
+              ).data.paidAt
+                == request.time
+            )
+
+
+            ||
+
+
+            /*
+             * =================================================
+             * LEGACY STANDALONE REDEMPTION
+             *
+             * Preserve existing coupon scanner behavior.
+             * It must NOT contain orderId.
+             * =================================================
+             */
+
+            (
+              !request.resource.data.keys().hasAny([
+                "orderId"
+              ])
+
+              && request.resource.data.couponToken
+                == couponToken
+
+              && request.resource.data.businessId
+                == businessId
+
+              && request.resource.data.redeemedBy
+                == request.auth.uid
+
+              && request.resource.data.redeemedAt
+                == request.time
+
+              && request.resource.data.createdAt
+                == request.time
+
+              && existsAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              )
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.status
+                == "redeemed"
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.redeemedBy
+                == request.auth.uid
+
+              && getAfter(
+                /databases/$(database)/documents/coupons/$(couponToken)
+              ).data.redeemedAt
+                == request.time
+            )
+          );
+
+
+        allow update, delete:
+
+          if false;
+      }
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMER ORDERS
+     * =====================================================
+     *
+     * Separate from POS orders.
+     *
+     * Customer:
+     *
+     * /orders/{orderId}
+     *
+     * POS:
+     *
+     * /businesses/{businessId}/orders/{orderId}
+     * =====================================================
+     */
+
+    match /orders/{orderId} {
+
+
+      allow get, list:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow create, update, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMER NOTIFICATIONS
+     * =====================================================
+     */
+
+    match /notifications/{notificationId} {
+
+
+      allow get, list:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow update:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId()
+
+        && request.resource.data.customerId
+          == resource.data.customerId
+
+        && request.resource.data.businessId
+          == resource.data.businessId
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "readAt"
+          ])
+        && request.resource.data.readAt == request.time;
+
+
+      allow create, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * PUSH TOKENS
+     * =====================================================
+     */
+
+    match /pushTokens/{tokenId} {
+      function validPushToken(data) {
+        return data.keys().hasOnly(["businessId", "customerId", "token", "platform", "deviceName", "active", "createdAt", "updatedAt"])
+          && data.token is string && data.token.size() > 0 && data.token.size() <= 4096
+          && data.platform is string && data.platform.size() <= 50
+          && optionalString(data, "deviceName", 200)
+          && data.active is bool
+          && data.createdAt is timestamp
+          && data.updatedAt == request.time;
+      }
+
+
+      allow create:
+
+        if isActiveCustomer()
+
+        && request.resource.data.customerId
+          == request.auth.uid
+
+        && request.resource.data.businessId
+          == customerBusinessId()
+
+        && validPushToken(request.resource.data)
+        && request.resource.data.createdAt == request.time;
+
+
+      allow update:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId()
+
+        && request.resource.data.customerId
+          == resource.data.customerId
+
+        && request.resource.data.businessId
+          == resource.data.businessId
+        && validPushToken(request.resource.data)
+        && request.resource.data.token == resource.data.token;
+
+
+      allow delete:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow get, list:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * LOYALTY
+     * =====================================================
+     */
+
+    match /loyaltyAccounts/{customerId} {
+
+
+      allow get:
+
+        if isActiveCustomer()
+
+        && customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow list:
+
+        if false;
+
+
+      allow create, update, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * DEFAULT DENY
+     * =====================================================
+     */
+
+    // Customer-safe receipt, written atomically by staff when a linked or coupon order is paid.
+    match /customerOrders/{receiptId} {
+      function validCoupon(d, order) {
+        let token = d.couponId;
+        let coupon = getAfter(/databases/$(database)/documents/coupons/$(token)).data;
+        let redemption = getAfter(/databases/$(database)/documents/businesses/$(d.businessId)/redemptions/$(token)).data;
+        return couponAllowedAt(coupon, d.businessId) && coupon.status == "redeemed"
+          && d.couponCode == coupon.displayCode && d.offerLabel == coupon.offerLabel
+          && redemption.businessId == d.businessId && redemption.couponToken == token && redemption.orderId == d.sourceOrderId
+          && order.coupon.token == token
+          && ((receiptId == token && coupon.customerId == d.customerId)
+            || (receiptId == "order_" + d.businessId + "_" + d.sourceOrderId
+              && order.get("customerId", null) == d.customerId
+              && coupon.get("customerId", null) != d.customerId));
+      }
+      function validLink(d, order) {
+        return receiptId == "order_" + d.businessId + "_" + d.sourceOrderId
+          && order.get("customerId", null) == d.customerId
+          && order.get("coupon", null) == null
+          && !d.keys().hasAny(["couponId", "couponCode", "offerLabel"]);
+      }
+      function validReceipt() {
+        let d = request.resource.data;
+        let order = getAfter(/databases/$(database)/documents/businesses/$(d.businessId)/orders/$(d.sourceOrderId)).data;
+        return d.keys().hasOnly(["businessId", "customerId", "sourceOrderId", "orderNumber", "items", "subtotal", "discountAmount", "taxAmount", "totalAmount", "couponId", "couponCode", "offerLabel", "status", "source", "createdAt"])
+          && d.customerId is string && d.customerId.size() > 0
+          && order.businessId == d.businessId && order.status == "paid"
+          && (d.get("couponId", null) != null ? validCoupon(d, order) : validLink(d, order))
+          && d.status == "completed" && d.source == "counter"
+          && d.subtotal == order.subtotal && d.discountAmount == order.discountTotal
+          && d.taxAmount == order.taxTotal && d.totalAmount == order.grandTotal
+          && d.createdAt is timestamp && d.createdAt == order.paidAt
+          && d.orderNumber is string && d.orderNumber.size() <= 100
+          && d.items is list && d.items.size() <= 200;
+      }
+      allow get, list: if isActiveCustomer() && resource.data.customerId == request.auth.uid;
+      allow create: if request.resource.data.businessId is string && canRedeem(request.resource.data.businessId) && validReceipt();
+      allow update, delete: if false;
+    }
+
+    // Bill customer links are optional and editable only before payment.
+    // Customer profiles live in customers/{auth uid}, scoped by businessId/status.
+    match /businesses/{businessId}/orders/{orderId} {
+      function validBillCustomer() {
+        let d = request.resource.data;
+        return d.customerDisplayFields is list
+          && d.customerDisplayFields.hasOnly(["firstName", "lastName", "email"])
+          && d.customerDisplayFields.size() == d.customerDisplayFields.toSet().size()
+          && ((d.customerId == null && d.customerDisplayFields.size() == 0)
+            || (d.customerId is string && d.customerId.size() > 0
+              && d.customerId.matches('^[^/]+$')
+              && d.customerDisplayFields.size() > 0
+              && exists(/databases/$(database)/documents/customers/$(d.customerId))
+              && couponAllowedAt(get(/databases/$(database)/documents/customers/$(d.customerId)).data, businessId)
+              && get(/databases/$(database)/documents/customers/$(d.customerId)).data.status == "active"));
+      }
+      allow update: if canRedeem(businessId)
+        && resource.data.businessId == businessId
+        && resource.data.status == "billing"
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["customerId", "customerDisplayFields", "updatedAt"])
+        && request.resource.data.updatedAt == request.time
+        && validBillCustomer();
+    }
+
+    match /customers/{customerId} {
+      allow list: if catalogReader(resource.data.businessId) && resource.data.status == "active";
+    }
+
+    // Spark-plan dispatch is performed by authenticated staff devices.
+    match /customers/{customerId} {
+      allow get: if catalogReader(resource.data.businessId);
+      allow list: if catalogManager(resource.data.businessId);
+    }
+    match /pushTokens/{tokenId} {
+      allow get, list: if catalogReader(resource.data.businessId);
+      allow update: if catalogReader(resource.data.businessId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["active", "updatedAt"])
+        && request.resource.data.active == false && request.resource.data.updatedAt == request.time;
+    }
+    match /notifications/{notificationId} {
+      function validStaffNotice() {
+        let d = request.resource.data;
+        let customer = get(/databases/$(database)/documents/customers/$(d.customerId)).data;
+        return d.keys().hasOnly(["businessId", "customerId", "title", "body", "type", "data", "promotional", "readAt", "createdAt", "pushStatus", "pushAttempts", "pushLeaseUntil", "deliveredTokens"])
+          && customer.businessId == d.businessId && customer.status == "active"
+          && d.title is string && d.title.size() <= 150 && d.body is string && d.body.size() <= 1000
+          && d.createdAt == request.time && d.readAt == null
+          && d.pushStatus == "pending" && d.pushAttempts == 0 && d.pushLeaseUntil == null
+          && d.deliveredTokens == [] && d.promotional is bool
+          && ((d.type == "coupon" && d.promotional == false
+            && d.data.keys().hasOnly(["couponId"])
+            && get(/databases/$(database)/documents/coupons/$(d.data.couponId)).data.customerId == d.customerId
+            && get(/databases/$(database)/documents/coupons/$(d.data.couponId)).data.businessId == d.businessId)
+          || (d.type == "offer" && d.promotional == true && catalogManager(d.businessId)
+            && d.data.keys().hasOnly(["offerId"])
+            && get(/databases/$(database)/documents/businesses/$(d.businessId)/campaigns/$(d.data.offerId)).data.audience == "public"
+            && get(/databases/$(database)/documents/businesses/$(d.businessId)/campaigns/$(d.data.offerId)).data.status in ["active", "scheduled"]));
+      }
+      allow get: if resource == null ? isAuthenticated() : catalogReader(resource.data.businessId);
+      allow list: if catalogReader(resource.data.businessId);
+      allow create: if catalogReader(request.resource.data.businessId) && validStaffNotice();
+      allow update: if catalogReader(resource.data.businessId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["pushStatus", "pushAttempts", "pushLeaseUntil", "pushUpdatedAt", "deliveredTokens"])
+        && request.resource.data.pushStatus in ["pending", "sending", "sent", "skipped", "failed"]
+        && request.resource.data.pushAttempts is int && request.resource.data.pushAttempts <= 8
+        && request.resource.data.pushAttempts >= resource.data.pushAttempts
+        && request.resource.data.deliveredTokens is list && request.resource.data.deliveredTokens.size() <= 50
+        && (request.resource.data.pushLeaseUntil == null || request.resource.data.pushLeaseUntil is timestamp)
+        && request.resource.data.pushUpdatedAt == request.time;
+    }
+
+    // Spark account requests: no Auth administration or scheduled deletion.
+    // uid, businessId, email, status, requestedAt, restoredAt, restoredBy.
+    match /staffAccountDeletions/{uid} {
+      function validRequest() {
+        let d = request.resource.data;
+        return d.keys().hasAll(["uid", "businessId", "email", "status", "requestedAt", "restoredAt", "restoredBy"])
+          && d.keys().hasOnly(["uid", "businessId", "email", "status", "requestedAt", "restoredAt", "restoredBy"])
+          && d.uid == uid && d.businessId is string && d.businessId.size() > 0
+          && d.email is string && d.email.size() <= 254 && d.requestedAt is timestamp
+          && ((d.status == "pending" && d.restoredAt == null && d.restoredBy == null)
+            || (d.status == "restored" && d.restoredAt is timestamp && d.restoredBy is string));
+      }
+      function ownNewRequest() {
+        let d = request.resource.data;
+        return isAuthenticated() && request.auth.uid == uid
+          && !isOrganizationOwner()
+          && isActiveMember(d.businessId) && memberRole(d.businessId) in ["manager", "staff"]
+          && d.email == request.auth.token.email.lower()
+          && d.status == "pending" && d.requestedAt == request.time;
+      }
+      // A paused user may inspect only their request, including with an old token.
+      allow get: if request.auth != null && (request.auth.uid == uid || isOrganizationOwner());
+      allow list: if isOrganizationOwner();
+      allow create: if validRequest() && ownNewRequest();
+      allow update: if validRequest() && (
+        (resource.data.status == "restored" && ownNewRequest())
+        || (isOrganizationOwner() && resource.data.status == "pending"
+          && request.time < resource.data.requestedAt + duration.value(30, 'd')
+          && request.resource.data.status == "restored"
+          && request.resource.data.restoredAt == request.time
+          && request.resource.data.restoredBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "restoredAt", "restoredBy"]))
+      );
+      allow delete: if false;
+    }
+
+    match /customerAccountDeletions/{uid} {
+      function validCustomerRequest() {
+        let d = request.resource.data;
+        return d.keys().hasAll(["uid", "email", "phone", "status", "requestedAt", "restoredAt", "restoredBy"])
+          && d.keys().hasOnly(["uid", "email", "phone", "status", "requestedAt", "restoredAt", "restoredBy"])
+          && d.uid == uid && (d.email == null || (d.email is string && d.email.size() <= 254))
+          && (d.phone == null || (d.phone is string && d.phone.size() <= 30))
+          && d.requestedAt is timestamp
+          && ((d.status == "pending" && d.restoredAt == null && d.restoredBy == null)
+            || (d.status == "restored" && d.restoredAt is timestamp && d.restoredBy is string));
+      }
+      function ownCustomerRequest() {
+        let d = request.resource.data;
+        let email = request.auth.token.get("email", null);
+        return isActiveCustomer() && request.auth.uid == uid && !isOrganizationOwner()
+          && d.email == (email == null ? null : email.lower())
+          && d.phone == request.auth.token.get("phone_number", null)
+          && d.status == "pending" && d.requestedAt == request.time;
+      }
+      allow get: if request.auth != null && (request.auth.uid == uid || isOrganizationOwner());
+      allow list: if isOrganizationOwner();
+      allow create: if validCustomerRequest() && ownCustomerRequest();
+      allow update: if validCustomerRequest() && (
+        (resource.data.status == "restored" && ownCustomerRequest())
+        || (isOrganizationOwner() && resource.data.status == "pending"
+          && request.time < resource.data.requestedAt + duration.value(30, 'd')
+          && request.resource.data.status == "restored"
+          && request.resource.data.restoredAt == request.time
+          && request.resource.data.restoredBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status", "restoredAt", "restoredBy"]))
+      );
+      allow delete: if false;
+    }
+
+    match /{document=**} {
+
+      allow read, write:
+
+        if false;
+    }
+  }
+}

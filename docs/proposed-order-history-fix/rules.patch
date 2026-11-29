@@ -1,0 +1,47 @@
+diff --git a/../flore-damore-staff/firestore.rules b/docs/proposed-order-history-fix/firestore.rules
+index bf9fa52..16ba28f 100644
+--- a/../flore-damore-staff/firestore.rules
++++ b/docs/proposed-order-history-fix/firestore.rules
+@@ -3499,19 +3499,34 @@ service cloud.firestore {
+      * =====================================================
+      */
+ 
+-    // Customer-safe receipt, written atomically by staff when a coupon order is paid.
+-    match /customerOrders/{couponId} {
++    // Customer-safe receipt, written atomically by staff when a linked or coupon order is paid.
++    match /customerOrders/{receiptId} {
++      function validCoupon(d, order) {
++        let token = d.couponId;
++        let coupon = getAfter(/databases/$(database)/documents/coupons/$(token)).data;
++        let redemption = getAfter(/databases/$(database)/documents/businesses/$(d.businessId)/redemptions/$(token)).data;
++        return couponAllowedAt(coupon, d.businessId) && coupon.status == "redeemed"
++          && d.couponCode == coupon.displayCode && d.offerLabel == coupon.offerLabel
++          && redemption.businessId == d.businessId && redemption.couponToken == token && redemption.orderId == d.sourceOrderId
++          && order.coupon.token == token
++          && ((receiptId == token && coupon.customerId == d.customerId)
++            || (receiptId == "order_" + d.businessId + "_" + d.sourceOrderId
++              && order.get("customerId", null) == d.customerId
++              && coupon.get("customerId", null) != d.customerId));
++      }
++      function validLink(d, order) {
++        return receiptId == "order_" + d.businessId + "_" + d.sourceOrderId
++          && order.get("customerId", null) == d.customerId
++          && order.get("coupon", null) == null
++          && !d.keys().hasAny(["couponId", "couponCode", "offerLabel"]);
++      }
+       function validReceipt() {
+         let d = request.resource.data;
+-        let coupon = getAfter(/databases/$(database)/documents/coupons/$(couponId)).data;
+-        let redemption = getAfter(/databases/$(database)/documents/businesses/$(d.businessId)/redemptions/$(couponId)).data;
+         let order = getAfter(/databases/$(database)/documents/businesses/$(d.businessId)/orders/$(d.sourceOrderId)).data;
+         return d.keys().hasOnly(["businessId", "customerId", "sourceOrderId", "orderNumber", "items", "subtotal", "discountAmount", "taxAmount", "totalAmount", "couponId", "couponCode", "offerLabel", "status", "source", "createdAt"])
+           && d.customerId is string && d.customerId.size() > 0
+-          && couponAllowedAt(coupon, d.businessId) && coupon.customerId == d.customerId && coupon.status == "redeemed"
+-          && d.couponId == couponId && d.couponCode == coupon.displayCode && d.offerLabel == coupon.offerLabel
+-          && redemption.businessId == d.businessId && redemption.couponToken == couponId && redemption.orderId == d.sourceOrderId
+-          && order.businessId == d.businessId && order.coupon.token == couponId && order.status == "paid"
++          && order.businessId == d.businessId && order.status == "paid"
++          && (d.get("couponId", null) != null ? validCoupon(d, order) : validLink(d, order))
+           && d.status == "completed" && d.source == "counter"
+           && d.subtotal == order.subtotal && d.discountAmount == order.discountTotal
+           && d.taxAmount == order.taxTotal && d.totalAmount == order.grandTotal

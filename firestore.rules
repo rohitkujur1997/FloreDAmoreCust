@@ -1,0 +1,1470 @@
+rules_version = '2';
+
+service cloud.firestore {
+
+  match /databases/{database}/documents {
+
+
+    /*
+     * =====================================================
+     * AUTH HELPERS
+     * =====================================================
+     */
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+
+    /*
+     * =====================================================
+     * BUSINESS MEMBER HELPERS
+     * =====================================================
+     */
+
+    function memberPath(businessId) {
+      return /databases/$(database)/documents/businesses/$(businessId)/members/$(request.auth.uid);
+    }
+
+
+    function isActiveMember(businessId) {
+
+      return isAuthenticated()
+
+        && exists(
+          memberPath(businessId)
+        )
+
+        && get(
+          memberPath(businessId)
+        ).data.active == true
+
+        && get(
+          memberPath(businessId)
+        ).data.businessId == businessId;
+    }
+
+
+    function memberRole(businessId) {
+      return get(
+        memberPath(businessId)
+      ).data.role;
+    }
+
+
+    function isOwner(businessId) {
+
+      return isActiveMember(businessId)
+
+        && memberRole(businessId)
+          == "owner";
+    }
+
+
+    function isOwnerOrManager(businessId) {
+
+      return isActiveMember(businessId)
+
+        && memberRole(businessId) in [
+          "owner",
+          "manager"
+        ];
+    }
+
+
+    function canRedeem(businessId) {
+
+      return isActiveMember(businessId)
+
+        && memberRole(businessId) in [
+          "owner",
+          "manager",
+          "staff"
+        ];
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMER HELPERS
+     * =====================================================
+     */
+
+    function customerPath() {
+      return /databases/$(database)/documents/customers/$(request.auth.uid);
+    }
+
+
+    function isCustomer(customerId) {
+
+      return isAuthenticated()
+
+        && request.auth.uid
+          == customerId;
+    }
+
+
+    function isActiveCustomer() {
+
+      return isAuthenticated()
+
+        && exists(
+          customerPath()
+        )
+
+        && get(
+          customerPath()
+        ).data.status == "active";
+    }
+
+
+    function customerBusinessId() {
+      return get(
+        customerPath()
+      ).data.businessId;
+    }
+
+
+    /*
+     * =====================================================
+     * CUSTOMERS
+     * =====================================================
+     */
+
+    function optionalString(data, key, maximum) {
+      return data.get(key, null) == null
+        || (data[key] is string && data[key].size() <= maximum);
+    }
+
+    function validCampaign(data) {
+      return data.name is string && data.name.size() > 0 && data.name.size() <= 200
+        && data.offerTitle is string && data.offerTitle.size() > 0 && data.offerTitle.size() <= 200
+        && data.offerDescription is string && data.offerDescription.size() <= 5000
+        && data.discountType in ["percentage", "flat"]
+        && data.discountValue is number && data.discountValue > 0
+        && (data.discountType != "percentage" || data.discountValue <= 100)
+        && data.minimumOrder is number && data.minimumOrder >= 0
+        && data.validFrom is timestamp && data.validUntil is timestamp
+        && data.validUntil > data.validFrom;
+    }
+
+    function validCustomer(data) {
+      return data.firstName is string && data.firstName.size() >= 2
+        && data.firstName.size() <= 50
+        && optionalString(data, "lastName", 50)
+        && optionalString(data, "phone", 20)
+        && optionalString(data, "email", 320)
+        && optionalString(data, "dateOfBirth", 10)
+        && optionalString(data, "profileImageUrl", 2048)
+        && data.marketingConsent is bool
+        && data.pushNotificationsEnabled is bool
+        && data.updatedAt == request.time;
+    }
+
+    match /customers/{customerId} {
+
+
+      allow create:
+
+        if isCustomer(
+          customerId
+        )
+
+        && validCustomer(request.resource.data)
+        && request.resource.data.keys().hasOnly([
+          "businessId", "firstName", "lastName", "email", "phone",
+          "authProvider", "dateOfBirth", "profileImageUrl", "marketingConsent",
+          "pushNotificationsEnabled", "status", "createdAt", "updatedAt"
+        ])
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.businessId is string
+        && exists(/databases/$(database)/documents/businesses/$(request.resource.data.businessId))
+
+        && request.resource.data.firstName
+          is string
+
+        && request.resource.data.status
+          == "active"
+
+        && request.resource.data.marketingConsent
+          is bool
+
+        && request.resource.data.pushNotificationsEnabled
+          is bool
+
+        && request.resource.data.authProvider in [
+          "phone",
+          "google",
+          "apple"
+        ]
+
+        && (
+
+          (
+            request.resource.data.authProvider
+              == "phone"
+
+            && request.auth.token.get("phone_number", null)
+              != null
+
+            && request.resource.data.phone
+              == request.auth.token.get("phone_number", null)
+          )
+
+          ||
+
+          (
+            request.resource.data.authProvider
+              == "google"
+
+            && request.auth.token.get("email", null)
+              != null
+
+            && request.resource.data.email
+              == request.auth.token.get("email", null)
+          )
+
+          ||
+
+          (
+            request.resource.data.authProvider
+              == "apple"
+
+            && (
+
+              (
+                request.auth.token.get("email", null)
+                  != null
+
+                && request.resource.data.email
+                  == request.auth.token.get("email", null)
+              )
+
+              ||
+
+              (
+                request.auth.token.get("email", null)
+                  == null
+
+                && request.resource.data.email
+                  == null
+              )
+            )
+          )
+        );
+
+
+      allow get:
+
+        if isCustomer(
+          customerId
+        );
+
+
+      allow list:
+
+        if false;
+
+
+      allow update:
+
+        if isCustomer(
+          customerId
+        )
+
+        && validCustomer(request.resource.data)
+
+        && request.resource.data.businessId
+          == resource.data.businessId
+
+        && request.resource.data.email
+          == resource.data.email
+
+        && request.resource.data.authProvider
+          == resource.data.authProvider
+
+        && request.resource.data.status
+          == resource.data.status
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "firstName",
+            "lastName",
+            "phone",
+            "dateOfBirth",
+            "profileImageUrl",
+            "marketingConsent",
+            "pushNotificationsEnabled",
+            "updatedAt"
+          ]);
+
+
+      allow delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * TOP-LEVEL COUPONS
+     * =====================================================
+     */
+
+    match /coupons/{couponToken} {
+
+
+      /*
+       * Public flyer coupons remain readable.
+       *
+       * Personal customer coupons are readable only
+       * by that customer or staff.
+       */
+
+      allow get:
+
+        if resource.data.source
+          == "flyer"
+
+        ||
+
+        (
+          isActiveCustomer()
+
+          && resource.data.customerId
+            == request.auth.uid
+
+          && resource.data.businessId
+            == customerBusinessId()
+        )
+
+        ||
+
+        (
+          resource.data.businessId
+            is string
+
+          && canRedeem(
+            resource.data.businessId
+          )
+        );
+
+
+      allow list:
+
+        if isAuthenticated()
+
+        && (
+
+          (
+            isActiveCustomer()
+
+            && resource.data.customerId
+              == request.auth.uid
+
+            && resource.data.businessId
+              == customerBusinessId()
+          )
+
+          ||
+
+          (
+            resource.data.businessId
+              is string
+
+            && canRedeem(
+              resource.data.businessId
+            )
+          )
+        );
+
+
+      /*
+       * =====================================================
+       * CREATE COUPON
+       * =====================================================
+       */
+
+      allow create:
+
+        if (
+
+          /*
+           * ===============================================
+           * STAFF / FLYER COUPON
+           * ===============================================
+           */
+
+          (
+            request.resource.data.businessId
+              is string
+
+            && isOwnerOrManager(
+              request.resource.data.businessId
+            )
+
+            && request.resource.data.createdBy
+              == request.auth.uid
+
+            && request.resource.data.campaignId
+              is string
+
+            && request.resource.data.batchId
+              is string
+
+            && request.resource.data.customerId
+              == null
+
+            && request.resource.data.source
+              == "flyer"
+
+            && request.resource.data.status
+              == "active"
+
+            && request.resource.data.redemptionCount
+              == 0
+
+            && request.resource.data.maximumRedemptions
+              == 1
+
+            && request.resource.data.displayCode
+              is string
+
+            && request.resource.data.qrValue
+              is string
+
+            && request.resource.data.offerLabel
+              is string
+
+            && request.resource.data.minimumOrderAmount
+              is number
+
+            && request.resource.data.validFrom
+              is timestamp
+
+            && request.resource.data.expiresAt
+              is timestamp
+
+            && request.resource.data.redeemedAt
+              == null
+
+            && request.resource.data.redeemedBy
+              == null
+          )
+
+
+          ||
+
+
+          /*
+           * ===============================================
+           * CUSTOMER CAMPAIGN CLAIM
+           * ===============================================
+           */
+
+          (
+            isActiveCustomer()
+
+            && request.resource.data.businessId
+              == customerBusinessId()
+
+            && request.resource.data.customerId
+              == request.auth.uid
+
+            && request.resource.data.createdBy
+              == request.auth.uid
+
+            && request.resource.data.source
+              == "campaign"
+
+            && request.resource.data.batchId
+              == null
+
+            && request.resource.data.campaignId
+              is string
+
+            && request.resource.data.status
+              == "active"
+
+            && request.resource.data.maximumRedemptions
+              == 1
+
+            && request.resource.data.redemptionCount
+              == 0
+
+            && request.resource.data.redeemedAt
+              == null
+
+            && request.resource.data.redeemedBy
+              == null
+
+            && request.resource.data.displayCode
+              is string
+
+            && request.resource.data.qrValue
+              is string
+
+            && request.resource.data.createdAt
+              == request.time
+
+            && request.resource.data.updatedAt
+              == request.time
+
+
+            /*
+             * Campaign must be public + active
+             */
+
+            && get(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+            ).data.audience
+              == "public"
+
+            && get(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+            ).data.status
+              == "active"
+
+
+            /*
+             * Coupon values must exactly match campaign
+             */
+
+            && request.resource.data.offerLabel
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.offerTitle
+
+            && request.resource.data.terms
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.offerDescription
+
+            && request.resource.data.minimumOrderAmount
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.minimumOrder
+
+            && request.resource.data.discountType
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.discountType
+
+            && request.resource.data.discountValue
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.discountValue
+
+            && request.resource.data.validFrom
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validFrom
+
+            && request.resource.data.expiresAt
+              == get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validUntil
+
+
+            /*
+             * Campaign must be running now
+             */
+
+            && request.time
+              >= get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validFrom
+
+            && request.time
+              <= get(
+                /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)
+              ).data.validUntil
+
+
+            /*
+             * Claim record must exist after same atomic write
+             */
+
+            && !exists(/databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid))
+            && existsAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            )
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.businessId
+              == request.resource.data.businessId
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.campaignId
+              == request.resource.data.campaignId
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.customerId
+              == request.auth.uid
+
+            && getAfter(
+              /databases/$(database)/documents/businesses/$(request.resource.data.businessId)/campaigns/$(request.resource.data.campaignId)/claims/$(request.auth.uid)
+            ).data.couponToken
+              == couponToken
+          )
+        );
+
+
+      /*
+       * =====================================================
+       * STAFF REDEMPTION
+       * =====================================================
+       */
+
+      allow update:
+
+        if resource.data.businessId
+          is string
+
+        && canRedeem(
+          resource.data.businessId
+        )
+
+        && resource.data.status
+          == "active"
+
+        && request.time >= resource.data.validFrom
+        && request.time <= resource.data.expiresAt
+        && resource.data.redemptionCount
+          < resource.data.maximumRedemptions
+
+        && request.resource.data.redemptionCount
+          == resource.data.redemptionCount + 1
+
+        && request.resource.data.status
+          == "redeemed"
+
+        && request.resource.data.redeemedBy
+          == request.auth.uid
+
+        && request.resource.data.redeemedAt
+          == request.time
+
+        && request.resource.data.updatedAt
+          == request.time
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "redemptionCount",
+            "status",
+            "redeemedBy",
+            "redeemedAt",
+            "updatedAt"
+          ])
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(resource.data.businessId)/redemptions/$(couponToken)
+        ).data.couponToken
+          == couponToken
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(resource.data.businessId)/redemptions/$(couponToken)
+        ).data.businessId
+          == resource.data.businessId
+
+        && getAfter(
+          /databases/$(database)/documents/businesses/$(resource.data.businessId)/redemptions/$(couponToken)
+        ).data.redeemedBy
+          == request.auth.uid;
+
+
+      allow delete:
+
+        if resource.data.businessId
+          is string
+
+        && isOwner(
+          resource.data.businessId
+        )
+
+        && resource.data.status
+          != "redeemed"
+
+        && resource.data.redemptionCount
+          == 0;
+    }
+
+
+    /*
+     * =====================================================
+     * BUSINESSES
+     * =====================================================
+     */
+
+    match /businesses/{businessId} {
+
+
+      allow get:
+
+        if isActiveMember(
+          businessId
+        );
+
+
+      allow list:
+
+        if false;
+
+
+      allow create:
+
+        if false;
+
+
+      allow update:
+
+        if isOwner(
+          businessId
+        );
+
+
+      allow delete:
+
+        if false;
+
+
+      /*
+       * ===================================================
+       * MEMBERS
+       * ===================================================
+       */
+
+      match /members/{memberId} {
+
+
+        allow get:
+
+          if isAuthenticated()
+
+          && (
+
+            memberId
+              == request.auth.uid
+
+            ||
+
+            isOwner(
+              businessId
+            )
+          );
+
+
+        allow list:
+
+          if isOwner(
+            businessId
+          );
+
+
+        allow create:
+
+          if isOwner(
+            businessId
+          )
+
+          && request.resource.data.uid
+            == memberId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.role in [
+            "manager",
+            "staff"
+          ]
+
+          && request.resource.data.active
+            == true
+
+          && request.resource.data.createdBy
+            == request.auth.uid;
+
+
+        allow update:
+
+          if isOwner(
+            businessId
+          )
+
+          && resource.data.role
+            != "owner"
+
+          && request.resource.data.uid
+            == resource.data.uid
+
+          && request.resource.data.businessId
+            == resource.data.businessId
+
+          && request.resource.data.role in [
+            "manager",
+            "staff"
+          ]
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "name",
+              "email",
+              "role",
+              "active",
+              "updatedAt"
+            ]);
+
+
+        allow delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * INVITATIONS
+       * ===================================================
+       */
+
+      match /invitations/{invitationId} {
+
+
+        allow get, list:
+
+          if isOwner(
+            businessId
+          );
+
+
+        allow get:
+
+          if isAuthenticated()
+
+          && request.auth.token.get("email_verified", false) == true
+          && request.auth.token.get("email", null)
+            != null
+
+          && resource.data.email
+            == request.auth.token.get("email", null);
+
+
+        allow create:
+
+          if isOwner(
+            businessId
+          )
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.email
+            is string
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.role in [
+            "manager",
+            "staff"
+          ]
+
+          && request.resource.data.status
+            == "pending"
+
+          && request.resource.data.createdBy
+            == request.auth.uid;
+
+
+        allow update:
+
+          if isAuthenticated()
+
+          && request.auth.token.get("email_verified", false) == true
+          && request.auth.token.get("email", null)
+            != null
+
+          && resource.data.status
+            == "pending"
+
+          && resource.data.email
+            == request.auth.token.get("email", null)
+
+          && request.resource.data.status
+            == "accepted"
+
+          && request.resource.data.acceptedBy
+            == request.auth.uid
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "status",
+              "acceptedBy",
+              "acceptedAt"
+            ]);
+
+
+        allow delete:
+
+          if false;
+      }
+
+
+      /*
+       * ===================================================
+       * CAMPAIGNS
+       * ===================================================
+       */
+
+      match /campaigns/{campaignId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          )
+
+          ||
+
+          (
+            isActiveCustomer()
+
+            && customerBusinessId()
+              == businessId
+
+            && resource.data.audience
+              == "public"
+
+            && resource.data.status in [
+              "active",
+              "scheduled"
+            ]
+          );
+
+
+        allow create:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && validCampaign(request.resource.data)
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.name
+            is string
+
+          && request.resource.data.offerTitle
+            is string
+
+          && request.resource.data.offerDescription
+            is string
+
+          && request.resource.data.audience in [
+            "public",
+            "private"
+          ]
+
+          && request.resource.data.discountType in [
+            "percentage",
+            "flat"
+          ]
+
+          && request.resource.data.discountValue
+            is number
+
+          && request.resource.data.minimumOrder
+            is number
+
+          && request.resource.data.validFrom
+            is timestamp
+
+          && request.resource.data.validUntil
+            is timestamp
+
+          && request.resource.data.status in [
+            "draft",
+            "scheduled",
+            "active",
+            "paused",
+            "ended",
+            "cancelled"
+          ];
+
+
+        allow update:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && validCampaign(request.resource.data)
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.audience in [
+            "public",
+            "private"
+          ]
+
+          && request.resource.data.status in [
+            "draft",
+            "scheduled",
+            "active",
+            "paused",
+            "ended",
+            "cancelled"
+          ];
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          );
+
+
+        /*
+         * ===================================================
+         * CAMPAIGN CLAIMS
+         * ===================================================
+         */
+
+        match /claims/{customerId} {
+
+
+          allow get:
+
+            if isActiveCustomer()
+
+            && request.auth.uid
+              == customerId
+
+            && customerBusinessId()
+              == businessId;
+
+
+          allow list:
+
+            if false;
+
+
+          /*
+           * Customer creates their claim lock.
+           *
+           * Coupon must be created in same atomic batch.
+           */
+
+          allow create:
+
+            if isActiveCustomer()
+
+            && request.auth.uid
+              == customerId
+
+            && customerBusinessId()
+              == businessId
+
+            && request.resource.data.businessId
+              == businessId
+
+            && request.resource.data.campaignId
+              == campaignId
+
+            && request.resource.data.customerId
+              == request.auth.uid
+
+            && request.resource.data.couponToken
+              is string
+
+            && request.resource.data.createdAt
+              == request.time
+
+
+            /*
+             * Campaign must be public and active.
+             */
+
+            && get(
+              /databases/$(database)/documents/businesses/$(businessId)/campaigns/$(campaignId)
+            ).data.audience
+              == "public"
+
+            && get(
+              /databases/$(database)/documents/businesses/$(businessId)/campaigns/$(campaignId)
+            ).data.status
+              == "active"
+
+
+            /*
+             * Matching coupon must exist after batch.
+             */
+
+            && existsAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            )
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.businessId
+              == businessId
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.campaignId
+              == campaignId
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.customerId
+              == request.auth.uid
+
+            && getAfter(
+              /databases/$(database)/documents/coupons/$(request.resource.data.couponToken)
+            ).data.source
+              == "campaign";
+
+
+          allow update, delete:
+
+            if false;
+        }
+      }
+
+
+      /*
+       * ===================================================
+       * COUPON GENERATION BATCHES
+       * ===================================================
+       */
+
+      match /batches/{batchId} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        allow create:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.campaignId
+            is string
+
+          && request.resource.data.createdBy
+            == request.auth.uid
+
+          && request.resource.data.quantity
+            is int
+
+          && request.resource.data.quantity
+            > 0
+
+          && request.resource.data.quantity
+            <= 1000
+
+          && request.resource.data.generatedCount
+            == 0
+
+          && request.resource.data.status
+            == "generating";
+
+
+        allow update:
+
+          if isOwnerOrManager(
+            businessId
+          )
+
+          && resource.data.businessId
+            == businessId
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.campaignId
+            == resource.data.campaignId
+
+          && request.resource.data.createdBy
+            == resource.data.createdBy
+
+          && request.resource.data.quantity
+            == resource.data.quantity
+
+          && request.resource.data.status in [
+            "generating",
+            "completed",
+            "failed"
+          ]
+
+          && request.resource.data.generatedCount
+            >= 0
+
+          && request.resource.data.generatedCount
+            <= resource.data.quantity
+
+          && request.resource.data
+            .diff(resource.data)
+            .affectedKeys()
+            .hasOnly([
+              "generatedCount",
+              "status",
+              "completedAt",
+              "updatedAt"
+            ]);
+
+
+        allow delete:
+
+          if isOwner(
+            businessId
+          );
+      }
+
+
+      /*
+       * ===================================================
+       * REDEMPTIONS
+       * ===================================================
+       */
+
+      match /redemptions/{couponToken} {
+
+
+        allow get, list:
+
+          if isActiveMember(
+            businessId
+          );
+
+
+        allow create:
+
+          if canRedeem(
+            businessId
+          )
+
+          && request.resource.data.couponToken
+            == couponToken
+
+          && request.resource.data.businessId
+            == businessId
+
+          && request.resource.data.redeemedBy
+            == request.auth.uid
+
+          && request.resource.data.redeemedAt
+            == request.time
+
+          && request.resource.data.createdAt
+            == request.time
+
+          && getAfter(/databases/$(database)/documents/coupons/$(couponToken)).data.businessId == businessId
+          && getAfter(/databases/$(database)/documents/coupons/$(couponToken)).data.redeemedAt == request.time
+          && getAfter(
+            /databases/$(database)/documents/coupons/$(couponToken)
+          ).data.status
+            == "redeemed"
+
+          && getAfter(
+            /databases/$(database)/documents/coupons/$(couponToken)
+          ).data.redemptionCount
+            == getAfter(
+              /databases/$(database)/documents/coupons/$(couponToken)
+            ).data.maximumRedemptions
+
+          && getAfter(
+            /databases/$(database)/documents/coupons/$(couponToken)
+          ).data.redeemedBy
+            == request.auth.uid;
+
+
+        allow update, delete:
+
+          if false;
+      }
+    }
+
+
+    /*
+     * =====================================================
+     * ORDERS
+     * =====================================================
+     */
+
+    match /orders/{orderId} {
+
+
+      allow get, list:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow create, update, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * NOTIFICATIONS
+     * =====================================================
+     */
+
+    match /notifications/{notificationId} {
+
+
+      allow get, list:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow update:
+
+        if isActiveCustomer()
+
+        && resource.data.customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId()
+
+        && request.resource.data.customerId
+          == resource.data.customerId
+
+        && request.resource.data.businessId
+          == resource.data.businessId
+
+        && request.resource.data
+          .diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            "readAt"
+          ])
+        && request.resource.data.readAt == request.time;
+
+
+      allow create, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * PUSH TOKENS
+     * =====================================================
+     */
+
+    function validPushToken(data) {
+      return data.keys().hasOnly(["businessId", "customerId", "token", "platform",
+        "deviceName", "active", "createdAt", "updatedAt"])
+        && data.token is string && data.token.size() > 0 && data.token.size() <= 256
+        && data.platform is string && data.platform.size() <= 32
+        && optionalString(data, "deviceName", 128)
+        && data.active is bool && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /pushTokens/{tokenId} {
+      allow create: if isActiveCustomer()
+        && request.resource.data.customerId == request.auth.uid
+        && request.resource.data.businessId == customerBusinessId()
+        && validPushToken(request.resource.data);
+      allow update: if isActiveCustomer()
+        && resource.data.customerId == request.auth.uid
+        && resource.data.businessId == customerBusinessId()
+        && request.resource.data.customerId == resource.data.customerId
+        && request.resource.data.businessId == resource.data.businessId
+        && request.resource.data.token == resource.data.token
+        && validPushToken(request.resource.data);
+      allow delete: if isAuthenticated() && resource.data.customerId == request.auth.uid;
+      allow get, list: if false;
+    }
+
+    /*
+     * =====================================================
+     * LOYALTY
+     * =====================================================
+     */
+
+    match /loyaltyAccounts/{customerId} {
+
+
+      allow get:
+
+        if isActiveCustomer()
+
+        && customerId
+          == request.auth.uid
+
+        && resource.data.businessId
+          == customerBusinessId();
+
+
+      allow list:
+
+        if false;
+
+
+      allow create, update, delete:
+
+        if false;
+    }
+
+
+    /*
+     * =====================================================
+     * DEFAULT DENY
+     * =====================================================
+     */
+
+    match /{document=**} {
+
+      allow read, write:
+
+        if false;
+    }
+  }
+}

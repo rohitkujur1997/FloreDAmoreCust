@@ -1,0 +1,45 @@
+{
+  "score": 4,
+  "summary": "Focused production security fix verified by Rules API read-back. The customer snapshot now preserves deployed personal coupon and invitation protections, and both apps enforce customer profile validation on create and update. This is not a full-system or zero-vulnerability certification.",
+  "production": {
+    "project": "flore-damore-offers",
+    "database": "(default)",
+    "edition": "STANDARD",
+    "release": "projects/flore-damore-offers/releases/cloud.firestore",
+    "ruleset": "projects/flore-damore-offers/rulesets/7a77ca46-7573-45ff-a1c4-9b3f4a1bdb47",
+    "updated": "2026-10-16T09:40:06.881568Z",
+    "sha256": "73ebfaa9e00aa962cf480c6ad3272d85037e568c3e52a07c40a6b9035fd7e4f6",
+    "matchesTestedRules": true
+  },
+  "validation": {
+    "deploymentRuleTests": 28,
+    "linkedOrderRuleTests": 10,
+    "realCheckoutCombinations": 6,
+    "selectedUnitTests": 17,
+    "typecheck": "passed",
+    "lint": "passed",
+    "sharedRulesGuard": "mismatch rejected; synchronized copies accepted"
+  },
+  "fixed": [
+    "Stale customer deployment snapshot replaced with verified production baseline",
+    "Customer profile create/update types, lengths, identity, scope and timestamps enforced",
+    "Nullable Apple email claims supported",
+    "Deployment hook blocks divergent customer/staff rules",
+    "Linked-order tests load actual customer deployment rules"
+  ],
+  "findings": [
+    {
+      "check": "Storage Abuse",
+      "severity": "minor",
+      "issue": "Some existing staff/business schemas still permit additional fields or lack complete size bounds; this focused profile fix does not comprehensively validate every shared collection.",
+      "recommendation": "Audit remaining schemas with their staff write paths and regression tests before tightening shared contracts."
+    },
+    {
+      "check": "Public bearer links",
+      "severity": "minor",
+      "issue": "Anonymous flyer coupon URLs intentionally expose their full coupon document to URL holders. Personal customer coupons require owner or staff access.",
+      "recommendation": "Keep private customer fields and secrets out of public flyer documents; introduce a separately sanitized public representation if flyer metadata must become private."
+    }
+  ],
+  "appRelease": "Profile form input limits are local UI changes awaiting the next app release. Server-side rules are deployed and protect existing app versions."
+}
